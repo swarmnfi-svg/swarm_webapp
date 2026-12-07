@@ -1,7 +1,10 @@
+// PURPOSE: Spring Boot configuration/startup component for SWARM.
 package com.biopower.config;
 
 import com.biopower.security.ApiKeyAuthenticationFilter;
 import com.biopower.security.CustomAccessDeniedHandler;
+import com.biopower.security.DeviceAuthenticationFilter;
+import com.biopower.security.IngestRateLimitFilter;
 import com.biopower.security.JwtAuthenticationEntryPoint;
 import com.biopower.security.JwtAuthenticationFilter;
 import lombok.RequiredArgsConstructor;
@@ -26,9 +29,7 @@ import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 
-import java.util.Arrays;
 import java.util.List;
-import java.util.stream.Collectors;
 
 @Configuration
 @EnableWebSecurity
@@ -40,10 +41,15 @@ public class SecurityConfig {
     private final CustomAccessDeniedHandler accessDeniedHandler;
     private final JwtAuthenticationFilter jwtFilter;
     private final ApiKeyAuthenticationFilter apiKeyAuthenticationFilter;
+    private final DeviceAuthenticationFilter deviceAuthenticationFilter;
+    private final IngestRateLimitFilter ingestRateLimitFilter;
     private final UserDetailsService userDetailsService;
 
     @Value("${biopower.cors.allowed-origins}")
     private String allowedOrigins;
+
+    @Value("${biopower.cors.allow-any-http-origin:true}")
+    private boolean allowAnyHttpOrigin;
 
     @Bean
     public PasswordEncoder passwordEncoder() {
@@ -76,19 +82,25 @@ public class SecurityConfig {
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
                         .requestMatchers("/health").permitAll()
+                        .requestMatchers("/auth/me", "/auth/change-password").authenticated()
                         .requestMatchers("/auth/**").permitAll()
                         .requestMatchers(HttpMethod.POST, "/iot/data").permitAll()
                         .requestMatchers(HttpMethod.POST, "/iot/batch").permitAll()
                         .requestMatchers("/control-center/**").hasRole("CONTROL_CENTER_ADMIN")
                         .requestMatchers("/partner/v1/**").authenticated()
+                        .requestMatchers("/admin/partner/**").hasRole("SUPER_ADMIN")
                         .requestMatchers("/admin/**").hasAnyRole("SUPER_ADMIN", "CONTROL_CENTER_ADMIN")
                         .requestMatchers(HttpMethod.POST, "/plants/**").hasAnyRole("SUPER_ADMIN", "PLANT_ADMIN")
                         .requestMatchers(HttpMethod.PUT, "/plants/**").hasAnyRole("SUPER_ADMIN", "PLANT_ADMIN")
                         .requestMatchers(HttpMethod.DELETE, "/plants/**").hasRole("SUPER_ADMIN")
                         .requestMatchers("/users/**").hasAnyRole("SUPER_ADMIN", "PLANT_ADMIN")
                         .requestMatchers("/settings/**").hasRole("SUPER_ADMIN")
+                        .requestMatchers("/main-control/**").hasRole("SUPER_ADMIN")
+                        .requestMatchers("/plc/**").hasRole("SUPER_ADMIN")
                         .anyRequest().authenticated())
                 .authenticationProvider(authenticationProvider())
+                .addFilterBefore(ingestRateLimitFilter, UsernamePasswordAuthenticationFilter.class)
+                .addFilterBefore(deviceAuthenticationFilter, UsernamePasswordAuthenticationFilter.class)
                 .addFilterBefore(apiKeyAuthenticationFilter, UsernamePasswordAuthenticationFilter.class)
                 .addFilterBefore(jwtFilter, UsernamePasswordAuthenticationFilter.class);
 
@@ -98,17 +110,7 @@ public class SecurityConfig {
     @Bean
     public CorsConfigurationSource corsConfigurationSource() {
         CorsConfiguration config = new CorsConfiguration();
-        List<String> origins = Arrays.stream(allowedOrigins.split(","))
-                .map(String::trim)
-                .filter(origin -> !origin.isEmpty())
-                .collect(Collectors.toList());
-        // Capacitor Android/iOS WebView (required for mobile APK)
-        if (!origins.contains("https://localhost")) {
-            origins.add("https://localhost");
-        }
-        if (!origins.contains("capacitor://localhost")) {
-            origins.add("capacitor://localhost");
-        }
+        List<String> origins = CorsOriginPatterns.build(allowedOrigins, allowAnyHttpOrigin);
         config.setAllowedOriginPatterns(origins);
         config.setAllowedMethods(List.of("GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"));
         config.setAllowedHeaders(List.of("*"));

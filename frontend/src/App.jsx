@@ -1,3 +1,4 @@
+// PURPOSE: React router for Control Center and plant-app pages (NOVA routes unchanged).
 import { useEffect } from 'react';
 import { Routes, Route, Navigate, useNavigate } from 'react-router-dom';
 import { useAuth } from './context/AuthContext';
@@ -9,7 +10,7 @@ import AuthCallback from './pages/AuthCallback';
 import Dashboard from './pages/Dashboard';
 import Plants from './pages/Plants';
 import Sensors from './pages/Sensors';
-import ConnectDevice from './pages/ConnectDevice';
+import FieldDeviceDetail from './pages/FieldDeviceDetail';
 import Analytics from './pages/Analytics';
 import Alerts from './pages/Alerts';
 import AIRecommendations from './pages/AIRecommendations';
@@ -17,6 +18,8 @@ import Maintenance from './pages/Maintenance';
 import Reports from './pages/Reports';
 import Users from './pages/Users';
 import Settings from './pages/Settings';
+import MainControl from './pages/MainControl';
+import PlcManagement from './pages/PlcManagement';
 import Partners from './pages/Partners';
 import Notifications from './pages/Notifications';
 import ChangePassword from './pages/ChangePassword';
@@ -29,6 +32,9 @@ import PlantInventory from './pages/control-center/PlantInventory';
 import Overview from './pages/control-center/Overview';
 import Approvals from './pages/control-center/Approvals';
 import HmiAccess from './pages/control-center/HmiAccess';
+import Devices from './pages/control-center/Devices';
+import DeviceDetail from './pages/control-center/DeviceDetail';
+import IotStatus from './pages/control-center/IotStatus';
 import { isNativeApp } from './utils/networkError';
 import { getHomeRoute, shouldShowControlCenter } from './utils/homeRoute';
 
@@ -111,6 +117,9 @@ function App() {
           <Route path="plants" element={<PlantInventory />} />
           <Route path="approvals" element={<Approvals />} />
           <Route path="hmi-access" element={<HmiAccess />} />
+          <Route path="devices" element={<Devices />} />
+          <Route path="devices/:id" element={<DeviceDetail />} />
+          <Route path="iot" element={<IotStatus />} />
           <Route path="change-password" element={<ChangePassword />} />
         </Route>
       ) : (
@@ -119,8 +128,9 @@ function App() {
           <Route path="dashboard" element={<Dashboard />} />
           <Route path="plant-hmi" element={<PlantHmi />} />
           <Route path="plants" element={<ProtectedRoute roles={['SUPER_ADMIN', 'PLANT_ADMIN']}><Plants /></ProtectedRoute>} />
-          <Route path="sensors" element={<ProtectedRoute roles={['SUPER_ADMIN', 'PLANT_ADMIN']}><Sensors /></ProtectedRoute>} />
-          <Route path="connect-device" element={<ProtectedRoute roles={['SUPER_ADMIN', 'PLANT_ADMIN', 'OPERATOR']}><ConnectDevice /></ProtectedRoute>} />
+          <Route path="sensors" element={<ProtectedRoute roles={['SUPER_ADMIN', 'PLANT_ADMIN', 'OPERATOR']}><Sensors /></ProtectedRoute>} />
+          <Route path="sensors/:id" element={<ProtectedRoute roles={['SUPER_ADMIN', 'PLANT_ADMIN', 'OPERATOR']}><FieldDeviceDetail /></ProtectedRoute>} />
+          <Route path="connect-device" element={<Navigate to="/sensors?tab=pair" replace />} />
           <Route path="analytics" element={<Analytics />} />
           <Route path="alerts" element={<Alerts />} />
           <Route path="ai" element={<AIRecommendations />} />
@@ -128,6 +138,8 @@ function App() {
           <Route path="reports" element={<Reports />} />
           <Route path="users" element={<ProtectedRoute roles={['SUPER_ADMIN', 'PLANT_ADMIN']}><Users /></ProtectedRoute>} />
           <Route path="partners" element={<ProtectedRoute roles={['SUPER_ADMIN']}><Partners /></ProtectedRoute>} />
+          <Route path="main-control" element={<ProtectedRoute roles={['SUPER_ADMIN']}><MainControl /></ProtectedRoute>} />
+          <Route path="plc" element={<ProtectedRoute roles={['SUPER_ADMIN']}><PlcManagement /></ProtectedRoute>} />
           <Route path="settings" element={<ProtectedRoute roles={['SUPER_ADMIN']}><Settings /></ProtectedRoute>} />
           <Route path="notifications" element={<Notifications />} />
           <Route path="change-password" element={<ChangePassword />} />

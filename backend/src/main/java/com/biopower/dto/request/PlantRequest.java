@@ -1,3 +1,4 @@
+// PURPOSE: Request/response DTO for SWARM API payloads (PlantRequest).
 package com.biopower.dto.request;
 
 import com.biopower.model.enums.PlantStatus;
@@ -8,6 +9,7 @@ import lombok.Data;
 
 import java.time.LocalDate;
 import java.util.List;
+import java.util.UUID;
 
 @Data
 public class PlantRequest {
@@ -21,4 +23,6 @@ public class PlantRequest {
     private LocalDate installationDate;
     private PlantStatus status;
     private List<String> enabledSensorTypes;
+    /** Optional tenant assignment when creating from Control Center. */
+    private UUID companyId;
 }

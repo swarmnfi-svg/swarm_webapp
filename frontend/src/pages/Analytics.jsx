@@ -1,22 +1,31 @@
+// PURPOSE: Historical analytics for whatever sensors the plant actually has.
 import { useState, useEffect, useMemo } from 'react';
 import {
-  Box, Typography, Card, CardContent, FormControl, InputLabel, Select, MenuItem,
-  ToggleButtonGroup, ToggleButton, CircularProgress, Grid,
+  Box, Card, CardContent, FormControl, InputLabel, Select, MenuItem,
+  ToggleButtonGroup, ToggleButton, Grid,
 } from '@mui/material';
-import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts';
-import { plantAPI, dashboardAPI } from '../services/api';
-import { SENSOR_LABELS, getSensorTypesForPlant } from '../utils/constants';
+import { plantAPI, dashboardAPI, sensorAPI } from '../services/api';
+import { getSensorTypesForPlant } from '../utils/constants';
+import useSensorCatalog from '../utils/useSensorCatalog';
+import EmptyState from '../components/common/EmptyState';
+import PageHeader from '../components/common/PageHeader';
+import ErrorState from '../components/common/ErrorState';
+import LoadingSkeleton from '../components/common/LoadingSkeleton';
+import TelemetryChart from '../components/telemetry/TelemetryChart';
 import { subHours, subDays, subWeeks, subMonths, format } from 'date-fns';
 
-const chartColors = ['#0066CC', '#00A86B', '#DC3545', '#FFC107', '#6f42c1'];
+const ANALYTICS_POLL_MS = 15000;
 
 export default function Analytics({ fixedPlantId, embedded = false, hidePlantSelector = false }) {
   const [plants, setPlants] = useState([]);
   const [selectedPlant, setSelectedPlant] = useState(fixedPlantId || '');
   const [range, setRange] = useState('day');
-  const [sensorType, setSensorType] = useState('TEMPERATURE');
+  const [sensorType, setSensorType] = useState('');
   const [chartData, setChartData] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const [plantSensorTypes, setPlantSensorTypes] = useState([]);
+  const { types, labels, units } = useSensorCatalog();
 
   useEffect(() => {
     if (fixedPlantId) {
@@ -31,10 +40,28 @@ export default function Analytics({ fixedPlantId, embedded = false, hidePlantSel
     });
   }, [fixedPlantId]);
 
-  const sensorOptions = useMemo(
-    () => getSensorTypesForPlant(plants.find((p) => p.plantId === Number(selectedPlant))),
-    [plants, selectedPlant],
-  );
+  useEffect(() => {
+    if (!selectedPlant) {
+      setPlantSensorTypes([]);
+      return undefined;
+    }
+    let cancelled = false;
+    sensorAPI.getByPlant(selectedPlant)
+      .then(({ data }) => {
+        if (cancelled) return;
+        const discovered = [...new Set((data.data || []).map((n) => n.sensorType).filter(Boolean))];
+        setPlantSensorTypes(discovered);
+      })
+      .catch(() => {
+        if (!cancelled) setPlantSensorTypes([]);
+      });
+    return () => { cancelled = true; };
+  }, [selectedPlant]);
+
+  const sensorOptions = useMemo(() => {
+    if (plantSensorTypes.length > 0) return plantSensorTypes;
+    return getSensorTypesForPlant(plants.find((p) => p.plantId === Number(selectedPlant)), types);
+  }, [plants, selectedPlant, plantSensorTypes, types]);
 
   useEffect(() => {
     if (sensorOptions.length > 0 && !sensorOptions.includes(sensorType)) {
@@ -43,28 +70,52 @@ export default function Analytics({ fixedPlantId, embedded = false, hidePlantSel
   }, [sensorOptions, sensorType]);
 
   useEffect(() => {
-    if (!selectedPlant) return;
-    setLoading(true);
-    const now = new Date();
-    const ranges = { hour: subHours(now, 1), day: subDays(now, 1), week: subWeeks(now, 1), month: subMonths(now, 1) };
-    const start = ranges[range] || subDays(now, 1);
+    if (!selectedPlant || !sensorType) return undefined;
+    let first = true;
+    const load = () => {
+      if (first) setLoading(true);
+      const now = new Date();
+      const ranges = { hour: subHours(now, 1), day: subDays(now, 1), week: subWeeks(now, 1), month: subMonths(now, 1) };
+      const start = ranges[range] || subDays(now, 1);
+      return dashboardAPI.getAnalytics(selectedPlant, {
+        sensorType,
+        start: start.toISOString(),
+        end: now.toISOString(),
+      }).then(({ data }) => {
+        const formatted = (data.data || []).map((r) => ({
+          time: format(new Date(r.recordedAt), range === 'hour' ? 'HH:mm' : 'MMM dd HH:mm'),
+          value: r.value,
+          unit: r.unit,
+        }));
+        setChartData(formatted);
+        setLoadError('');
+      }).catch((err) => {
+        setChartData([]);
+        const status = err.response?.status;
+        const message = err.response?.data?.message;
+        if (status === 403) {
+          setLoadError('You do not have access to this plant.');
+        } else {
+          setLoadError(message || 'Unable to load analytics for this plant.');
+        }
+      }).finally(() => {
+        first = false;
+        setLoading(false);
+      });
+    };
 
-    dashboardAPI.getAnalytics(selectedPlant, {
-      sensorType,
-      start: start.toISOString().slice(0, 19),
-      end: now.toISOString().slice(0, 19),
-    }).then(({ data }) => {
-      const formatted = (data.data || []).map((r) => ({
-        time: format(new Date(r.recordedAt), range === 'hour' ? 'HH:mm' : 'MMM dd HH:mm'),
-        value: r.value,
-      }));
-      setChartData(formatted);
-    }).finally(() => setLoading(false));
+    load();
+    const interval = setInterval(load, ANALYTICS_POLL_MS);
+    return () => clearInterval(interval);
   }, [selectedPlant, range, sensorType]);
 
   return (
     <Box>
-      {!embedded && <Typography variant="h5" fontWeight={700} sx={{ mb: 3 }}>Historical Analytics</Typography>}
+      <PageHeader
+        hidden={embedded}
+        title="Historical analytics"
+        subtitle="Trends use actual ingested readings. The sensor list is whatever the plant currently reports."
+      />
 
       <Grid container spacing={2} sx={{ mb: 3 }}>
         {!hidePlantSelector && (
@@ -81,7 +132,7 @@ export default function Analytics({ fixedPlantId, embedded = false, hidePlantSel
           <FormControl fullWidth size="small">
             <InputLabel>Sensor</InputLabel>
             <Select value={sensorType} label="Sensor" onChange={(e) => setSensorType(e.target.value)}>
-              {sensorOptions.map((s) => <MenuItem key={s} value={s}>{SENSOR_LABELS[s]}</MenuItem>)}
+              {sensorOptions.map((s) => <MenuItem key={s} value={s}>{labels[s] || s}</MenuItem>)}
             </Select>
           </FormControl>
         </Grid>
@@ -97,18 +148,19 @@ export default function Analytics({ fixedPlantId, embedded = false, hidePlantSel
 
       <Card>
         <CardContent>
-          <Typography variant="h6" sx={{ mb: 2 }}>{SENSOR_LABELS[sensorType]} Trend</Typography>
-          {loading ? <CircularProgress /> : (
-            <ResponsiveContainer width="100%" height={400}>
-              <LineChart data={chartData}>
-                <CartesianGrid strokeDasharray="3 3" />
-                <XAxis dataKey="time" tick={{ fontSize: 12 }} />
-                <YAxis />
-                <Tooltip />
-                <Legend />
-                <Line type="monotone" dataKey="value" stroke={chartColors[0]} strokeWidth={2} dot={false} name={SENSOR_LABELS[sensorType]} />
-              </LineChart>
-            </ResponsiveContainer>
+          {!selectedPlant ? (
+            <EmptyState title="No plant selected" description="Assign a plant to view sensor trends." />
+          ) : loading ? (
+            <LoadingSkeleton variant="table" count={6} />
+          ) : loadError ? (
+            <ErrorState description={loadError} />
+          ) : (
+            <TelemetryChart
+              data={chartData}
+              name={labels[sensorType] || sensorType || 'Sensor'}
+              unit={chartData[0]?.unit || units[sensorType]}
+              height={400}
+            />
           )}
         </CardContent>
       </Card>

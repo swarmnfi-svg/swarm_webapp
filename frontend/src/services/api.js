@@ -1,9 +1,26 @@
+// PURPOSE: Axios API client used by non-NOVA SWARM pages.
 import axios from 'axios';
+import { Capacitor } from '@capacitor/core';
 
 const PRODUCTION_API = 'https://api.swarm.co.in/api';
 
+export function resolveApiBase() {
+  const envUrl = import.meta.env.VITE_API_URL;
+  if (envUrl && String(envUrl).trim()) {
+    return String(envUrl).trim();
+  }
+  try {
+    if (import.meta.env.PROD && Capacitor.isNativePlatform()) {
+      return PRODUCTION_API;
+    }
+  } catch {
+    /* ignore missing Capacitor in some test/build contexts */
+  }
+  return '/api';
+}
+
 const api = axios.create({
-  baseURL: import.meta.env.VITE_API_URL || (import.meta.env.PROD ? PRODUCTION_API : '/api'),
+  baseURL: resolveApiBase(),
   headers: { 'Content-Type': 'application/json' },
 });
 
@@ -76,6 +93,13 @@ export const deviceAPI = {
   espConfigure: (ip, password, config) => api.post('/devices/esp/configure', config, { params: { ip, password } }),
 };
 
+export const fieldDeviceAPI = {
+  list: (plantId) => api.get('/field-devices', { params: plantId ? { plantId } : {} }),
+  get: (id) => api.get(`/field-devices/${id}`),
+  upsertChannel: (id, data) => api.put(`/field-devices/${id}/channels`, data),
+  rotateSecret: (id) => api.post(`/field-devices/${id}/rotate-secret`),
+};
+
 export const dashboardAPI = {
   getDashboard: (plantId) => api.get(`/dashboard/${plantId}`),
   getAnalytics: (plantId, params) => api.get(`/analytics/${plantId}`, { params }),
@@ -128,10 +152,15 @@ export const partnerAPI = {
   revokeApiKey: (id) => api.delete(`/admin/partner/api-keys/${id}`),
 };
 
+export const catalogAPI = {
+  getSensorTypes: () => api.get('/catalog/sensor-types'),
+};
+
 export const controlCenterAPI = {
   listCompanies: () => api.get('/control-center/companies'),
   createCompany: (data) => api.post('/control-center/companies', data),
   getCompany: (id) => api.get(`/control-center/companies/${id}`),
+  updateCompany: (id, data) => api.patch(`/control-center/companies/${id}`, data),
   disableCompany: (id) => api.patch(`/control-center/companies/${id}/disable`),
   enableCompany: (id) => api.patch(`/control-center/companies/${id}/enable`),
   createSuperAdmin: (id, data) => api.post(`/control-center/companies/${id}/super-admin`, data),
@@ -139,13 +168,39 @@ export const controlCenterAPI = {
   listPlants: () => api.get('/control-center/plants'),
   listUnassignedPlants: () => api.get('/control-center/plants/unassigned'),
   createPlant: (data) => api.post('/control-center/plants', data),
+  updatePlant: (id, data) => api.patch(`/control-center/plants/${id}`, data),
   setPlantHmi: (id, enabled) => api.patch(`/control-center/plants/${id}/hmi`, { enabled }),
+  listDevices: (params) => api.get('/control-center/devices', { params }),
+  registerDevice: (data) => api.post('/control-center/devices', data),
+  getDevice: (id) => api.get(`/control-center/devices/${id}`),
+  getProvisioning: (id) => api.get(`/control-center/devices/${id}/provisioning`),
+  rotateDeviceSecret: (id) => api.post(`/control-center/devices/${id}/rotate-secret`),
+  revokeDeviceSecret: (id) => api.post(`/control-center/devices/${id}/revoke-secret`),
+  reassignDevice: (id, data) => api.patch(`/control-center/devices/${id}/assignment`, data),
+  setDeviceLifecycle: (id, data) => api.patch(`/control-center/devices/${id}/lifecycle`, data),
+  deviceAudit: (id) => api.get(`/control-center/devices/${id}/audit`),
+  upsertDeviceChannel: (id, data) => api.put(`/control-center/devices/${id}/channels`, data),
+  iotStatus: () => api.get('/control-center/iot/status'),
   overview: () => api.get('/control-center/overview'),
   listUsers: (queue = 'pending') => api.get('/control-center/users', { params: { queue } }),
   approveUser: (id, data) => api.post(`/control-center/users/${id}/approve`, data),
   rejectUser: (id) => api.post(`/control-center/users/${id}/reject`),
   deleteUser: (id) => api.delete(`/control-center/users/${id}`),
   deleteCompany: (id) => api.delete(`/control-center/companies/${id}`),
+};
+
+export const mainControlAPI = {
+  get: () => api.get('/main-control'),
+  setPlantPlc: (plantId, enabled) => api.patch(`/main-control/plants/${plantId}/plc`, { enabled }),
+};
+
+export const plcAPI = {
+  listEquipment: (plantId) => api.get('/plc/equipment', { params: plantId ? { plantId } : {} }),
+  sendCommand: (body) => api.post('/plc/commands', body),
+  getPayloadConfig: (deviceId) => api.get(`/plc/devices/${deviceId}/payload-config`),
+  savePayloadConfig: (deviceId, body) => api.put(`/plc/devices/${deviceId}/payload-config`, body),
+  previewPayload: (deviceId, schemaJson) => api.post(`/plc/devices/${deviceId}/payload-preview`, { schemaJson }),
+  mqttMessages: (deviceId) => api.get(`/plc/devices/${deviceId}/mqtt-messages`),
 };
 
 export const hmiAPI = {

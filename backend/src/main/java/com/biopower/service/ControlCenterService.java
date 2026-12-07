@@ -1,9 +1,11 @@
+// PURPOSE: Application service implementing SWARM controlcenter business rules.
 package com.biopower.service;
 
 import com.biopower.dto.request.ApproveUserRequest;
 import com.biopower.dto.request.AssignPlantsRequest;
 import com.biopower.dto.request.CompanyRequest;
 import com.biopower.dto.request.PlantRequest;
+import com.biopower.dto.request.PlantUpdateRequest;
 import com.biopower.dto.request.SuperAdminRequest;
 import com.biopower.dto.response.CompanyDetailResponse;
 import com.biopower.dto.response.CompanyResponse;
@@ -23,7 +25,9 @@ import com.biopower.model.enums.PlantStatus;
 import com.biopower.model.enums.UserRole;
 import com.biopower.model.enums.UserStatus;
 import com.biopower.repository.CompanyRepository;
+import com.biopower.repository.DeviceRepository;
 import com.biopower.repository.PlantRepository;
+import com.biopower.repository.SensorMessageRepository;
 import com.biopower.repository.SensorNodeRepository;
 import com.biopower.repository.UserRepository;
 import com.biopower.util.PlantSensorTypes;
@@ -37,6 +41,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.UUID;
 import java.util.stream.Collectors;
 
 @Service
@@ -47,6 +52,8 @@ public class ControlCenterService {
     private final UserRepository userRepository;
     private final PlantRepository plantRepository;
     private final SensorNodeRepository sensorNodeRepository;
+    private final DeviceRepository deviceRepository;
+    private final SensorMessageRepository sensorMessageRepository;
     private final PlantService plantService;
     private final PasswordEncoder passwordEncoder;
     private final SensorHeartbeat sensorHeartbeat;
@@ -70,7 +77,20 @@ public class ControlCenterService {
     }
 
     @Transactional
-    public CompanyResponse setCompanyStatus(Long id, CompanyStatus status) {
+    public CompanyResponse updateCompany(UUID id, CompanyRequest request) {
+        Company company = findCompany(id);
+        String name = request.getName().trim();
+        companyRepository.findByNameIgnoreCase(name).ifPresent(existing -> {
+            if (!existing.getId().equals(id)) {
+                throw new BadRequestException("Company name already exists");
+            }
+        });
+        company.setName(name);
+        return toCompanyResponse(companyRepository.save(company));
+    }
+
+    @Transactional
+    public CompanyResponse setCompanyStatus(UUID id, CompanyStatus status) {
         Company company = findCompany(id);
         company.setStatus(status);
         return toCompanyResponse(companyRepository.save(company));
@@ -97,7 +117,7 @@ public class ControlCenterService {
     }
 
     @Transactional(readOnly = true)
-    public CompanyDetailResponse getCompany(Long id) {
+    public CompanyDetailResponse getCompany(UUID id) {
         Company company = findCompany(id);
         User superAdmin = userRepository.findByCompanyAndRole(company, UserRole.SUPER_ADMIN).orElse(null);
         List<PlantResponse> plantResponses = plantRepository.findByCompany(company).stream()
@@ -127,7 +147,7 @@ public class ControlCenterService {
     }
 
     @Transactional
-    public UserResponse createSuperAdmin(Long companyId, SuperAdminRequest request) {
+    public UserResponse createSuperAdmin(UUID companyId, SuperAdminRequest request) {
         Company company = findCompany(companyId);
         if (company.getStatus() == CompanyStatus.DISABLED) {
             throw new BadRequestException("Company is disabled");
@@ -155,7 +175,7 @@ public class ControlCenterService {
     }
 
     @Transactional
-    public CompanyDetailResponse assignPlants(Long companyId, AssignPlantsRequest request) {
+    public CompanyDetailResponse assignPlants(UUID companyId, AssignPlantsRequest request) {
         Company company = findCompany(companyId);
         List<Long> plantIds = request.getPlantIds() == null ? List.of() : request.getPlantIds();
         List<Plant> currentlyAssigned = plantRepository.findByCompany(company);
@@ -215,7 +235,35 @@ public class ControlCenterService {
                         Set.copyOf(PlantSensorTypes.parseList(request.getEnabledSensorTypes()))))
                 .hmiEnabled(false)
                 .build();
+        if (request.getCompanyId() != null) {
+            plant.setCompany(findCompany(request.getCompanyId()));
+        }
         plant = plantRepository.save(plant);
+        grantPlantToTenantSuperAdmin(plant);
+        return plantService.getPlantById(plant.getPlantId());
+    }
+
+    @Transactional
+    public PlantResponse updatePlant(Long plantId, PlantUpdateRequest request) {
+        Plant plant = plantRepository.findById(plantId)
+                .orElseThrow(() -> new ResourceNotFoundException("Plant not found: " + plantId));
+        if (request.getPlantName() != null && !request.getPlantName().isBlank()) {
+            plant.setPlantName(request.getPlantName().trim());
+        }
+        if (request.getLocation() != null) {
+            plant.setLocation(request.getLocation());
+        }
+        if (request.getStatus() != null) {
+            plant.setStatus(request.getStatus());
+        }
+        if (request.getCompanyId() != null) {
+            if (plant.getCompany() != null && !plant.getCompany().getId().equals(request.getCompanyId())) {
+                throw new BadRequestException("Plant already belongs to another tenant");
+            }
+            plant.setCompany(findCompany(request.getCompanyId()));
+        }
+        plantRepository.save(plant);
+        grantPlantToTenantSuperAdmin(plant);
         return plantService.getPlantById(plant.getPlantId());
     }
 
@@ -305,8 +353,11 @@ public class ControlCenterService {
     }
 
     @Transactional
-    public void deleteCompany(Long companyId) {
+    public void deleteCompany(UUID companyId) {
         Company company = findCompany(companyId);
+        if (deviceRepository.existsByTenantId(companyId) || sensorMessageRepository.existsByTenantId(companyId)) {
+            throw new BadRequestException("Cannot delete a tenant that has telemetry history");
+        }
         for (Plant plant : plantRepository.findByCompany(company)) {
             plant.setCompany(null);
             plantRepository.save(plant);
@@ -371,7 +422,7 @@ public class ControlCenterService {
         }
     }
 
-    private Company findCompany(Long id) {
+    private Company findCompany(UUID id) {
         return companyRepository.findById(id)
                 .orElseThrow(() -> new ResourceNotFoundException("Company not found: " + id));
     }
@@ -474,5 +525,19 @@ public class ControlCenterService {
             }
         }
         return null;
+    }
+
+    private void grantPlantToTenantSuperAdmin(Plant plant) {
+        if (plant.getCompany() == null) {
+            return;
+        }
+        userRepository.findByCompanyAndRole(plant.getCompany(), UserRole.SUPER_ADMIN).ifPresent(superAdmin -> {
+            boolean already = superAdmin.getAssignedPlants().stream()
+                    .anyMatch(p -> p.getPlantId().equals(plant.getPlantId()));
+            if (!already) {
+                superAdmin.getAssignedPlants().add(plant);
+                userRepository.save(superAdmin);
+            }
+        });
     }
 }

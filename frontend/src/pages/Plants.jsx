@@ -1,3 +1,4 @@
+// PURPOSE: SWARM plant-app page: Plants.
 import { useState, useEffect } from 'react';
 import {
   Box, Typography, Button, Card, Table, TableBody, TableCell, TableContainer,
@@ -9,8 +10,9 @@ import { Add, Edit, Delete } from '@mui/icons-material';
 import { plantAPI, sensorAPI } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import {
-  PLANT_TYPES, formatPlantType, getHealthColor, SENSOR_LABELS, SENSOR_TYPES, HARDWARE_PRESETS,
+  PLANT_TYPES, formatPlantType, getHealthColor, HARDWARE_PRESETS,
 } from '../utils/constants';
+import useSensorCatalog from '../utils/useSensorCatalog';
 
 const emptyForm = {
   plantName: '', plantType: 'BIOGAS', location: '', capacity: '', feedstockType: '',
@@ -33,9 +35,16 @@ export default function Plants() {
   const [sensorEditId, setSensorEditId] = useState(null);
   const [sensorForm, setSensorForm] = useState(emptySensorForm);
   const [error, setError] = useState('');
+  const { types: SENSOR_TYPES, labels: SENSOR_LABELS } = useSensorCatalog();
 
   const loadPlants = () => {
-    plantAPI.getAll().then(({ data }) => setPlants(data.data || [])).finally(() => setLoading(false));
+    plantAPI.getAll()
+      .then(({ data }) => {
+        setPlants(data.data || []);
+        setError('');
+      })
+      .catch(() => setError('Unable to load plants.'))
+      .finally(() => setLoading(false));
   };
 
   const loadPlantSensors = async (plantId) => {
@@ -170,7 +179,13 @@ export default function Plants() {
               </TableRow>
             </TableHead>
             <TableBody>
-              {plants.map((p) => (
+              {plants.length === 0 ? (
+                <TableRow>
+                  <TableCell colSpan={7} align="center">
+                    No plants yet. Control Center assigns sites to your tenant, or Super Admin can add one here.
+                  </TableCell>
+                </TableRow>
+              ) : plants.map((p) => (
                 <TableRow key={p.plantId}>
                   <TableCell>{p.plantName}</TableCell>
                   <TableCell>{formatPlantType(p.plantType)}</TableCell>
