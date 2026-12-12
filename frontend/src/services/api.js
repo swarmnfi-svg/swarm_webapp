@@ -196,6 +196,14 @@ export const mainControlAPI = {
 
 export const plcAPI = {
   listEquipment: (plantId) => api.get('/plc/equipment', { params: plantId ? { plantId } : {} }),
+  plantSummary: (plantId) => api.get(`/plc/plants/${plantId}/summary`),
+  listCommands: ({ plantId, deviceId, limit } = {}) => api.get('/plc/commands', {
+    params: {
+      ...(plantId ? { plantId } : {}),
+      ...(deviceId ? { deviceId } : {}),
+      ...(limit ? { limit } : {}),
+    },
+  }),
   sendCommand: (body) => api.post('/plc/commands', body),
   getPayloadConfig: (deviceId) => api.get(`/plc/devices/${deviceId}/payload-config`),
   savePayloadConfig: (deviceId, body) => api.put(`/plc/devices/${deviceId}/payload-config`, body),

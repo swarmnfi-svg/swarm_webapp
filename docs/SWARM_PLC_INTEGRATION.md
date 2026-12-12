@@ -145,6 +145,16 @@ See `docs/SWARM_DATABASE_REFERENCE.md` (`plc_equipment`, `plc_commands`, `plants
 
 ---
 
+## PLC V2 semantic plant UI (OWC500)
+
+GitHub SWARM now understands hub **schemaVersion 2.0** messages (`DISCOVERY` / `TELEMETRY` / `COMMAND` / `COMMAND_RESULT`) in addition to legacy `equipment`+`status`.
+
+- Plant summary: `GET /api/plc/plants/{plantId}/summary` (PLC UP/DOWN, CPU, AUTO/MANUAL, faults, MPCB, E-stop, quality, remote availability, timing.live).
+- Numeric cycle apply: `POST /api/plc/commands` with schema `timing_commit` parameters (`mainOn`/`mainOff`/`blowOn`/`blowOff` raw values). Builds V2 `COMMAND` JSON; hub performs D100–D103 staging + M111 commit.
+- Audit: `GET /api/plc/commands?plantId=` lists `plc_commands` (submit/publish/ACK/REJECT). Reconnect never auto-writes retained D500–D503.
+- Example schema: `docs/owc500-plc-v2-schema.example.json`.
+- Subscribe also covers `swarm/v1/devices/+/plc` and `…/response`. Align `MQTT_PLC_WRITE_TOPIC_TEMPLATE` with the hub (`swarm/v1/devices/{deviceUid}/plc/command` for RC3).
+
 ## API endpoints
 
 | Method | Path | Role |
@@ -152,6 +162,8 @@ See `docs/SWARM_DATABASE_REFERENCE.md` (`plc_equipment`, `plc_commands`, `plants
 | GET | `/api/main-control` | SUPER_ADMIN |
 | PATCH | `/api/main-control/plants/{plantId}/plc` | SUPER_ADMIN |
 | GET | `/api/plc/equipment?plantId=` | SUPER_ADMIN |
+| GET | `/api/plc/plants/{plantId}/summary` | SUPER_ADMIN |
+| GET | `/api/plc/commands?plantId=` | SUPER_ADMIN |
 | POST | `/api/plc/commands` | SUPER_ADMIN |
 
 Example command response (`ApiResponse`):

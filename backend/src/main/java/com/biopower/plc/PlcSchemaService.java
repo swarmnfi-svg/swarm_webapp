@@ -37,6 +37,9 @@ public class PlcSchemaService {
             if (schema.getSchemaVersion() <= 0) {
                 schema.setSchemaVersion(1);
             }
+            if (schema.getProtocolVersion() == null || schema.getProtocolVersion().isBlank()) {
+                schema.setProtocolVersion(schema.getSchemaVersion() >= 2 ? "2.0" : "1.0");
+            }
             validateDefinition(schema);
             return schema;
         } catch (BadRequestException ex) {
@@ -82,7 +85,97 @@ public class PlcSchemaService {
                 if (command.getPayload() == null) {
                     command.setPayload(Map.of());
                 }
+                if (command.getParameters() == null) {
+                    command.setParameters(new java.util.LinkedHashMap<>());
+                }
+                if (command.getKind() == null || command.getKind().isBlank()) {
+                    command.setKind(command.getParameters().isEmpty() ? "coil" : "timing_commit");
+                }
+                for (Map.Entry<String, PlcSchema.Parameter> entry : command.getParameters().entrySet()) {
+                    PlcSchema.Parameter param = entry.getValue();
+                    if (param == null) {
+                        throw new BadRequestException("Null parameter definition for " + entry.getKey());
+                    }
+                    if (param.getDataType() == null || param.getDataType().isBlank()) {
+                        param.setDataType("number");
+                    }
+                    param.setDataType(param.getDataType().trim().toLowerCase(Locale.ROOT));
+                    if (param.getMin() != null && param.getMax() != null && param.getMin() > param.getMax()) {
+                        throw new BadRequestException("Invalid min/max for parameter " + entry.getKey());
+                    }
+                }
             }
+        }
+    }
+
+    /**
+     * Validates numeric command parameters against schema definitions.
+     * Accepts either flat numbers or {@code { "value": n }} objects (hub wire form).
+     */
+    public void validateCommandParameters(PlcSchema.Command command, Map<String, Object> parameters) {
+        Map<String, PlcSchema.Parameter> defs = command.getParameters() == null
+                ? Map.of()
+                : command.getParameters();
+        if (defs.isEmpty()) {
+            return;
+        }
+        Map<String, Object> provided = parameters == null ? Map.of() : parameters;
+        for (Map.Entry<String, PlcSchema.Parameter> entry : defs.entrySet()) {
+            String key = entry.getKey();
+            PlcSchema.Parameter def = entry.getValue();
+            Object raw = provided.get(key);
+            if (raw == null) {
+                if (def.isRequired()) {
+                    throw new BadRequestException("Missing required parameter " + key);
+                }
+                continue;
+            }
+            Double number = toNumber(raw);
+            if (number == null) {
+                throw new BadRequestException("Parameter " + key + " must be numeric");
+            }
+            if (def.getMin() != null && number < def.getMin()) {
+                throw new BadRequestException("Parameter " + key + " below minimum " + def.getMin());
+            }
+            if (def.getMax() != null && number > def.getMax()) {
+                throw new BadRequestException("Parameter " + key + " above maximum " + def.getMax());
+            }
+        }
+    }
+
+    public boolean isProtocolV2(PlcSchema schema) {
+        if (schema == null) {
+            return false;
+        }
+        String protocol = schema.getProtocolVersion();
+        return schema.getSchemaVersion() >= 2
+                || (protocol != null && protocol.trim().startsWith("2"));
+    }
+
+    public static Double toNumber(Object raw) {
+        if (raw == null) {
+            return null;
+        }
+        if (raw instanceof Number number) {
+            return number.doubleValue();
+        }
+        if (raw instanceof Map<?, ?> map) {
+            Object value = map.get("value");
+            return toNumber(value);
+        }
+        if (raw instanceof JsonNode node) {
+            if (node.isNumber()) {
+                return node.asDouble();
+            }
+            if (node.isObject() && node.has("value")) {
+                return toNumber(node.get("value"));
+            }
+            return null;
+        }
+        try {
+            return Double.parseDouble(String.valueOf(raw).trim());
+        } catch (NumberFormatException ex) {
+            return null;
         }
     }
 
@@ -285,10 +378,18 @@ public class PlcSchemaService {
     private String typeError(String equipmentId, PlcSchema.Field field, JsonNode value) {
         String type = field.getType() == null ? "string" : field.getType();
         return switch (type) {
-            case "number" -> value.isNumber() ? null
-                    : equipmentId + "." + field.getKey() + " must be a number";
-            case "integer" -> value.isIntegralNumber() ? null
-                    : equipmentId + "." + field.getKey() + " must be an integer";
+            case "number" -> {
+                if (!value.isNumber()) {
+                    yield equipmentId + "." + field.getKey() + " must be a number";
+                }
+                yield rangeError(equipmentId, field, value.asDouble());
+            }
+            case "integer" -> {
+                if (!value.isIntegralNumber()) {
+                    yield equipmentId + "." + field.getKey() + " must be an integer";
+                }
+                yield rangeError(equipmentId, field, value.asDouble());
+            }
             case "boolean" -> value.isBoolean() ? null
                     : equipmentId + "." + field.getKey() + " must be a boolean";
             case "enum" -> {
@@ -302,5 +403,15 @@ public class PlcSchemaService {
             default -> value.isTextual() || value.isNumber() || value.isBoolean() ? null
                     : equipmentId + "." + field.getKey() + " has an unsupported value";
         };
+    }
+
+    private String rangeError(String equipmentId, PlcSchema.Field field, double number) {
+        if (field.getMin() != null && number < field.getMin()) {
+            return equipmentId + "." + field.getKey() + " below minimum " + field.getMin();
+        }
+        if (field.getMax() != null && number > field.getMax()) {
+            return equipmentId + "." + field.getKey() + " above maximum " + field.getMax();
+        }
+        return null;
     }
 }

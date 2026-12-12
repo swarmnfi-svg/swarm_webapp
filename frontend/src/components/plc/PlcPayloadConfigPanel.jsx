@@ -14,22 +14,25 @@ const emptyEquipment = () => ({
   id: 'equipment-1',
   name: 'Equipment 1',
   type: 'generic',
+  role: '',
   fields: [
     { key: 'status', type: 'enum', required: true, values: 'ON,OFF', unit: '', example: 'ON' },
   ],
   commands: [
-    { id: 'on', label: 'Turn ON', payload: '{"status":"ON"}' },
-    { id: 'off', label: 'Turn OFF', payload: '{"status":"OFF"}' },
+    { id: 'on', label: 'Turn ON', kind: 'coil', payload: '{"status":"ON"}', parametersJson: '{}' },
+    { id: 'off', label: 'Turn OFF', kind: 'coil', payload: '{"status":"OFF"}', parametersJson: '{}' },
   ],
 });
 
-function toSchema(equipment) {
+function toSchema(equipment, protocolVersion = '2.0') {
   return {
-    schemaVersion: 1,
+    schemaVersion: protocolVersion.startsWith('2') ? 2 : 1,
+    protocolVersion,
     equipment: equipment.map((eq) => ({
       id: eq.id,
       name: eq.name,
       type: eq.type,
+      role: eq.role || undefined,
       fields: (eq.fields || []).map((f) => ({
         key: f.key,
         type: f.type,
@@ -42,8 +45,16 @@ function toSchema(equipment) {
       })),
       commands: (eq.commands || []).map((c) => {
         let payload = {};
+        let parameters = {};
         try { payload = c.payload ? JSON.parse(c.payload) : {}; } catch { payload = {}; }
-        return { id: c.id, label: c.label, payload };
+        try { parameters = c.parametersJson ? JSON.parse(c.parametersJson) : {}; } catch { parameters = {}; }
+        return {
+          id: c.id,
+          label: c.label,
+          kind: c.kind || (Object.keys(parameters).length ? 'timing_commit' : 'coil'),
+          payload,
+          parameters,
+        };
       }),
     })),
   };
@@ -55,6 +66,7 @@ function fromSchema(schema) {
     id: eq.id || `equipment-${i + 1}`,
     name: eq.name || eq.id,
     type: eq.type || 'generic',
+    role: eq.role || '',
     fields: (eq.fields || []).map((f) => ({
       key: f.key,
       type: f.type || 'string',
@@ -66,13 +78,16 @@ function fromSchema(schema) {
     commands: (eq.commands || []).map((c) => ({
       id: c.id,
       label: c.label || c.id,
+      kind: c.kind || 'coil',
       payload: JSON.stringify(c.payload || {}, null, 0),
+      parametersJson: JSON.stringify(c.parameters || {}, null, 0),
     })),
   }));
 }
 
 export default function PlcPayloadConfigPanel({ deviceId }) {
   const [equipment, setEquipment] = useState([emptyEquipment()]);
+  const [protocolVersion, setProtocolVersion] = useState('2.0');
   const [preview, setPreview] = useState(null);
   const [messages, setMessages] = useState([]);
   const [error, setError] = useState('');
@@ -84,6 +99,7 @@ export default function PlcPayloadConfigPanel({ deviceId }) {
       .then(({ data }) => {
         const cfg = data.data;
         setEquipment(fromSchema(cfg.schemaJson));
+        setProtocolVersion(cfg.schemaJson?.protocolVersion || (cfg.schemaJson?.schemaVersion >= 2 ? '2.0' : '1.0'));
         setPreview(cfg);
       })
       .catch((e) => setError(e.response?.data?.message || 'Failed to load PLC schema'));
@@ -96,18 +112,18 @@ export default function PlcPayloadConfigPanel({ deviceId }) {
 
   useEffect(() => {
     const timer = setTimeout(() => {
-      plcAPI.previewPayload(deviceId, toSchema(equipment))
+      plcAPI.previewPayload(deviceId, toSchema(equipment, protocolVersion))
         .then(({ data }) => setPreview(data.data))
         .catch(() => {});
     }, 400);
     return () => clearTimeout(timer);
-  }, [deviceId, equipment]);
+  }, [deviceId, equipment, protocolVersion]);
 
   const save = async () => {
     setSaving(true);
     setError('');
     try {
-      const { data } = await plcAPI.savePayloadConfig(deviceId, { schemaJson: toSchema(equipment) });
+      const { data } = await plcAPI.savePayloadConfig(deviceId, { schemaJson: toSchema(equipment, protocolVersion) });
       setPreview(data.data);
       setInfo(`Saved schema version ${data.data.version}`);
       load();
@@ -129,12 +145,25 @@ export default function PlcPayloadConfigPanel({ deviceId }) {
           <Box>
             <Typography variant="h6">PLC telemetry schema</Typography>
             <Typography variant="body2" color="text.secondary">
-              Define equipment, fields, and commands. Expected MQTT JSON updates as you edit. Saving creates a new version.
+              Define equipment, fields, commands, and numeric parameter schemas (PLC V2). Saving creates a new version.
             </Typography>
           </Box>
-          <Button variant="contained" onClick={save} disabled={saving}>
-            {saving ? 'Saving…' : 'Save schema version'}
-          </Button>
+          <Stack direction="row" spacing={1} alignItems="center">
+            <TextField
+              select
+              size="small"
+              label="Protocol"
+              value={protocolVersion}
+              onChange={(e) => setProtocolVersion(e.target.value)}
+              sx={{ minWidth: 120 }}
+            >
+              <MenuItem value="1.0">1.0 legacy</MenuItem>
+              <MenuItem value="2.0">2.0 semantic</MenuItem>
+            </TextField>
+            <Button variant="contained" onClick={save} disabled={saving}>
+              {saving ? 'Saving…' : 'Save schema version'}
+            </Button>
+          </Stack>
         </Stack>
         {preview?.version > 0 && (
           <Chip size="small" label={`Active version ${preview.version}`} sx={{ mb: 2 }} />
@@ -148,6 +177,7 @@ export default function PlcPayloadConfigPanel({ deviceId }) {
               <TextField size="small" label="Equipment id" value={eq.id} onChange={(e) => updateEq(eqIndex, { id: e.target.value })} />
               <TextField size="small" label="Name" value={eq.name} onChange={(e) => updateEq(eqIndex, { name: e.target.value })} />
               <TextField size="small" label="Type" value={eq.type} onChange={(e) => updateEq(eqIndex, { type: e.target.value })} />
+              <TextField size="small" label="Role" value={eq.role || ''} onChange={(e) => updateEq(eqIndex, { role: e.target.value })} />
               <IconButton color="error" onClick={() => setEquipment((prev) => prev.filter((_, i) => i !== eqIndex))} disabled={equipment.length === 1}>
                 <Delete />
               </IconButton>
@@ -206,34 +236,52 @@ export default function PlcPayloadConfigPanel({ deviceId }) {
             <Typography variant="subtitle2" sx={{ mt: 2, mb: 1 }}>Commands</Typography>
             {(eq.commands || []).map((cmd, ci) => (
               <Grid container spacing={1} key={ci} sx={{ mb: 1 }}>
-                <Grid item xs={12} sm={3}>
+                <Grid item xs={12} sm={2}>
                   <TextField fullWidth size="small" label="Command id" value={cmd.id} onChange={(e) => {
                     const commands = [...eq.commands];
                     commands[ci] = { ...cmd, id: e.target.value };
                     updateEq(eqIndex, { commands });
                   }} />
                 </Grid>
-                <Grid item xs={12} sm={3}>
+                <Grid item xs={12} sm={2}>
                   <TextField fullWidth size="small" label="Label" value={cmd.label} onChange={(e) => {
                     const commands = [...eq.commands];
                     commands[ci] = { ...cmd, label: e.target.value };
                     updateEq(eqIndex, { commands });
                   }} />
                 </Grid>
-                <Grid item xs={12} sm={5}>
+                <Grid item xs={12} sm={2}>
+                  <TextField select fullWidth size="small" label="Kind" value={cmd.kind || 'coil'} onChange={(e) => {
+                    const commands = [...eq.commands];
+                    commands[ci] = { ...cmd, kind: e.target.value };
+                    updateEq(eqIndex, { commands });
+                  }}>
+                    <MenuItem value="coil">coil</MenuItem>
+                    <MenuItem value="timing_commit">timing_commit</MenuItem>
+                    <MenuItem value="generic">generic</MenuItem>
+                  </TextField>
+                </Grid>
+                <Grid item xs={12} sm={3}>
                   <TextField fullWidth size="small" label="Payload JSON" value={cmd.payload} onChange={(e) => {
                     const commands = [...eq.commands];
                     commands[ci] = { ...cmd, payload: e.target.value };
                     updateEq(eqIndex, { commands });
                   }} />
                 </Grid>
-                <Grid item xs={12} sm={1}>
+                <Grid item xs={11} sm={2}>
+                  <TextField fullWidth size="small" label="Parameters JSON" value={cmd.parametersJson || '{}'} onChange={(e) => {
+                    const commands = [...eq.commands];
+                    commands[ci] = { ...cmd, parametersJson: e.target.value };
+                    updateEq(eqIndex, { commands });
+                  }} />
+                </Grid>
+                <Grid item xs={1} sm={1}>
                   <IconButton size="small" onClick={() => updateEq(eqIndex, { commands: eq.commands.filter((_, i) => i !== ci) })}><Delete fontSize="small" /></IconButton>
                 </Grid>
               </Grid>
             ))}
             <Button size="small" startIcon={<Add />} onClick={() => updateEq(eqIndex, {
-              commands: [...eq.commands, { id: 'command', label: 'Command', payload: '{}' }],
+              commands: [...eq.commands, { id: 'command', label: 'Command', kind: 'coil', payload: '{}', parametersJson: '{}' }],
             })}>Add command</Button>
           </Box>
         ))}

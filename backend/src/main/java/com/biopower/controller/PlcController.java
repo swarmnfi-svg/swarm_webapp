@@ -8,6 +8,7 @@ import com.biopower.dto.response.MqttMessageResponse;
 import com.biopower.dto.response.PlcCommandResponse;
 import com.biopower.dto.response.PlcEquipmentResponse;
 import com.biopower.dto.response.PlcPayloadConfigResponse;
+import com.biopower.dto.response.PlcPlantSummaryResponse;
 import com.biopower.security.UserPrincipal;
 import com.biopower.service.DevicePayloadConfigService;
 import com.biopower.service.PlcCommandService;
@@ -37,13 +38,30 @@ public class PlcController {
         return ResponseEntity.ok(ApiResponse.success(plcCommandService.listEquipment(principal, plantId)));
     }
 
+    @GetMapping("/plants/{plantId}/summary")
+    public ResponseEntity<ApiResponse<PlcPlantSummaryResponse>> plantSummary(
+            @PathVariable Long plantId,
+            @AuthenticationPrincipal UserPrincipal principal) {
+        return ResponseEntity.ok(ApiResponse.success(plcCommandService.plantSummary(principal, plantId)));
+    }
+
+    @GetMapping("/commands")
+    public ResponseEntity<ApiResponse<List<PlcCommandResponse>>> listCommands(
+            @RequestParam(required = false) Long plantId,
+            @RequestParam(required = false) Long deviceId,
+            @RequestParam(required = false, defaultValue = "50") int limit,
+            @AuthenticationPrincipal UserPrincipal principal) {
+        return ResponseEntity.ok(ApiResponse.success(
+                plcCommandService.listCommands(principal, plantId, deviceId, limit)));
+    }
+
     @PostMapping("/commands")
     public ResponseEntity<ApiResponse<PlcCommandResponse>> sendCommand(
             @Valid @RequestBody PlcCommandRequest request,
             @AuthenticationPrincipal UserPrincipal principal) {
         PlcCommandResponse result = plcCommandService.sendCommand(request, principal);
         String message = result.isPublished()
-                ? "Command published. Reported status updates when the device sends telemetry."
+                ? "Command published. Reported status updates when the device sends telemetry or COMMAND_RESULT."
                 : "Command stored but not published.";
         return ResponseEntity.ok(ApiResponse.success(message, result));
     }

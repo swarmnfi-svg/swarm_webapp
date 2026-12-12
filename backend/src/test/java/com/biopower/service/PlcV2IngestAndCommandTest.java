@@ -1,0 +1,235 @@
+// PURPOSE: PLC V2 TELEMETRY ingest + numeric SET_CYCLE command payload shape.
+package com.biopower.service;
+
+import com.biopower.dto.request.PlcCommandRequest;
+import com.biopower.dto.response.PlcCommandResponse;
+import com.biopower.model.entity.Device;
+import com.biopower.model.entity.DevicePayloadConfig;
+import com.biopower.model.entity.Plant;
+import com.biopower.model.entity.PlcCommand;
+import com.biopower.model.entity.PlcEquipment;
+import com.biopower.model.enums.DeviceKind;
+import com.biopower.model.enums.DeviceLifecycle;
+import com.biopower.model.enums.PlcCommandState;
+import com.biopower.mqtt.MqttBrokerProperties;
+import com.biopower.mqtt.MqttCommandPublisher;
+import com.biopower.plc.PlcSchemaService;
+import com.biopower.repository.DevicePayloadConfigRepository;
+import com.biopower.repository.DeviceRepository;
+import com.biopower.repository.PlantRepository;
+import com.biopower.repository.PlcCommandRepository;
+import com.biopower.repository.PlcEquipmentRepository;
+import com.biopower.security.UserPrincipal;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
+import org.mockito.InjectMocks;
+import org.mockito.Mock;
+import org.mockito.Spy;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+@ExtendWith(MockitoExtension.class)
+class PlcV2IngestAndCommandTest {
+
+    @Mock PlantAccessService plantAccessService;
+    @Mock PlantRepository plantRepository;
+    @Mock DeviceRepository deviceRepository;
+    @Mock PlcEquipmentRepository plcEquipmentRepository;
+    @Mock PlcCommandRepository plcCommandRepository;
+    @Mock MqttCommandPublisher mqttCommandPublisher;
+    @Mock MqttBrokerProperties mqttBrokerProperties;
+    @Mock DevicePayloadConfigRepository payloadConfigRepository;
+    @Mock DevicePayloadConfigService devicePayloadConfigService;
+    @Spy ObjectMapper objectMapper = new ObjectMapper();
+    @Spy PlcSchemaService plcSchemaService = new PlcSchemaService(new ObjectMapper());
+
+    @InjectMocks
+    PlcCommandService commandService;
+
+    @InjectMocks
+    PlcIngestService ingestService;
+
+    UUID tenantId;
+    UserPrincipal admin;
+    Plant plant;
+    Device device;
+
+    @BeforeEach
+    void setUp() {
+        tenantId = UUID.fromString("00000000-0000-4000-8000-000000000003");
+        admin = new UserPrincipal(1L, "Admin", "admin@example.com", "x",
+                List.of(new SimpleGrantedAuthority("ROLE_SUPER_ADMIN")),
+                true, List.of(7L), List.of(), tenantId);
+        plant = Plant.builder().plantId(7L).plantName("OWC500").plcEnabled(true).build();
+        device = Device.builder()
+                .id(11L)
+                .plantId(7L)
+                .tenantId(tenantId)
+                .deviceUid("SWARM-HUB-ABCD")
+                .deviceName("Hub")
+                .deviceKind(DeviceKind.ESP_HUB)
+                .lifecycle(DeviceLifecycle.ACTIVE)
+                .build();
+        lenient().when(plantAccessService.isSuperAdmin(admin)).thenReturn(true);
+        lenient().when(plantAccessService.resolveAccessiblePlantIds(admin)).thenReturn(List.of(7L));
+    }
+
+    @Test
+    void ingestsV2TelemetryPlantSummaryAndTiming() {
+        ObjectNode root = objectMapper.createObjectNode();
+        root.put("schemaVersion", "2.0");
+        root.put("messageType", "TELEMETRY");
+        root.put("deviceId", "SWARM-HUB-ABCD");
+        root.put("messageId", "t-1");
+        ObjectNode plc = root.putObject("plc");
+        plc.put("connected", true);
+        plc.put("cpuStatus", "RUN");
+        plc.put("machineStatus", "RUNNING");
+        plc.put("operatingMode", "AUTO");
+        plc.put("quality", "GOOD");
+        plc.put("emergencyStop", "INACTIVE");
+        plc.put("remoteAvailability", "ENABLED");
+        ObjectNode timing = root.putObject("timing");
+        timing.put("commitState", "IDLE");
+        ObjectNode live = timing.putObject("live");
+        live.put("mainOn", 1800);
+        live.put("mainOff", 60);
+        live.put("blowOn", 600);
+        live.put("blowOff", 9000);
+        ArrayNode equipment = root.putArray("equipment");
+        ObjectNode plantItem = equipment.addObject();
+        plantItem.put("id", "PLANT");
+        plantItem.put("status", "RUNNING");
+        plantItem.put("controlMode", "AUTO");
+        ObjectNode y0 = equipment.addObject();
+        y0.put("id", "y0");
+        y0.put("status", "ON");
+        y0.put("quality", "GOOD");
+
+        when(deviceRepository.findFirstByDeviceUid("SWARM-HUB-ABCD")).thenReturn(Optional.of(device));
+        when(plcEquipmentRepository.findByDeviceIdAndEquipment(eq(11L), any()))
+                .thenReturn(Optional.empty());
+        when(plcEquipmentRepository.save(any())).thenAnswer(inv -> {
+            PlcEquipment row = inv.getArgument(0);
+            if (row.getId() == null) {
+                row.setId(row.getEquipment().equals("plant") ? 1L : 2L);
+            }
+            return row;
+        });
+        when(deviceRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+
+        ingestService.ingestPayload(device, root, "swarm/v1/devices/SWARM-HUB-ABCD/plc");
+
+        ArgumentCaptor<PlcEquipment> captor = ArgumentCaptor.forClass(PlcEquipment.class);
+        verify(plcEquipmentRepository, org.mockito.Mockito.atLeast(2)).save(captor.capture());
+        assertTrue(captor.getAllValues().stream().anyMatch(r -> "plant".equals(r.getEquipment())));
+        PlcEquipment plantRow = captor.getAllValues().stream()
+                .filter(r -> "plant".equals(r.getEquipment()))
+                .findFirst()
+                .orElseThrow();
+        assertEquals("RUNNING", plantRow.getReportedStatus());
+        assertNotNull(plantRow.getParameters());
+        assertTrue(plantRow.getParameters().has("timing"));
+        assertEquals(1800, plantRow.getParameters().get("timing").get("live").get("mainOn").asInt());
+    }
+
+    @Test
+    void buildsV2TimingCommitCommand() throws Exception {
+        ObjectNode schemaJson = objectMapper.createObjectNode();
+        schemaJson.put("schemaVersion", 2);
+        schemaJson.put("protocolVersion", "2.0");
+        ArrayNode equipment = schemaJson.putArray("equipment");
+        ObjectNode cycle = equipment.addObject();
+        cycle.put("id", "cycle");
+        ArrayNode commands = cycle.putArray("commands");
+        ObjectNode setCycle = commands.addObject();
+        setCycle.put("id", "set_cycle");
+        setCycle.put("kind", "timing_commit");
+        ObjectNode parameters = setCycle.putObject("parameters");
+        putParam(parameters, "mainOn", 150, 18000);
+        putParam(parameters, "mainOff", 5, 240);
+        putParam(parameters, "blowOn", 100, 18000);
+        putParam(parameters, "blowOff", 600, 30000);
+
+        DevicePayloadConfig config = DevicePayloadConfig.builder()
+                .id(9L)
+                .deviceId(11L)
+                .version(3)
+                .active(true)
+                .schemaJson(schemaJson)
+                .build();
+
+        when(plantRepository.findById(7L)).thenReturn(Optional.of(plant));
+        when(deviceRepository.findById(11L)).thenReturn(Optional.of(device));
+        when(payloadConfigRepository.findFirstByDeviceIdAndActiveTrueOrderByVersionDesc(11L))
+                .thenReturn(Optional.of(config));
+        when(plcEquipmentRepository.findByDeviceIdAndEquipment(11L, "cycle"))
+                .thenReturn(Optional.of(PlcEquipment.builder()
+                        .id(5L).tenantId(tenantId).plantId(7L).deviceId(11L)
+                        .equipment("cycle").reportedStatus("MONITOR").build()));
+        when(plcCommandRepository.save(any())).thenAnswer(inv -> {
+            PlcCommand cmd = inv.getArgument(0);
+            if (cmd.getId() == null) {
+                cmd.setId(88L);
+            }
+            return cmd;
+        });
+        when(mqttBrokerProperties.getPlcWriteTopicTemplate())
+                .thenReturn("swarm/v1/devices/{deviceUid}/plc/command");
+        when(mqttCommandPublisher.publish(any(), any()))
+                .thenReturn(new MqttCommandPublisher.Result(true, null));
+
+        PlcCommandRequest request = new PlcCommandRequest();
+        request.setPlantId(7L);
+        request.setDeviceId(11L);
+        request.setEquipment("cycle");
+        request.setCommandId("set_cycle");
+        request.setStatus("APPLY");
+        request.setPayload(Map.of(
+                "parameters", Map.of(
+                        "mainOn", Map.of("value", 1800),
+                        "mainOff", 60,
+                        "blowOn", 600,
+                        "blowOff", 9000
+                )
+        ));
+
+        PlcCommandResponse response = commandService.sendCommand(request, admin);
+        assertEquals(PlcCommandState.PUBLISHED, response.getCommandState());
+        ArgumentCaptor<String> payload = ArgumentCaptor.forClass(String.class);
+        verify(mqttCommandPublisher).publish(eq("swarm/v1/devices/SWARM-HUB-ABCD/plc/command"), payload.capture());
+        JsonNode body = objectMapper.readTree(payload.getValue());
+        assertEquals("2.0", body.get("schemaVersion").asText());
+        assertEquals("COMMAND", body.get("messageType").asText());
+        assertEquals("cycle", body.get("equipmentId").asText());
+        assertEquals("set_cycle", body.get("operation").get("id").asText());
+        assertEquals(1800, body.get("parameters").get("mainOn").get("value").asInt());
+        assertEquals(60, body.get("parameters").get("mainOff").get("value").asInt());
+    }
+
+    private void putParam(ObjectNode parent, String key, int min, int max) {
+        ObjectNode p = parent.putObject(key);
+        p.put("dataType", "number");
+        p.put("min", min);
+        p.put("max", max);
+        p.put("required", true);
+    }
+}

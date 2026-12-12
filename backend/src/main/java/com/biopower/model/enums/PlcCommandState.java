@@ -5,5 +5,9 @@ public enum PlcCommandState {
     SUBMITTED,
     PUBLISHED,
     PUBLISH_FAILED,
-    ACKNOWLEDGED
+    ACKNOWLEDGED,
+    /** Hub/PLC rejected the command (e.g. timing NACK, out of range, busy). */
+    REJECTED,
+    /** Hub reported FAILED (e.g. Modbus unverified). */
+    FAILED
 }

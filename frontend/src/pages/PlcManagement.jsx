@@ -1,4 +1,4 @@
-// PURPOSE: Super Admin PLC equipment list and schema-driven MQTT control.
+// PURPOSE: Super Admin semantic plant UI + schema-driven PLC V2 control (OWC500 §17).
 import { useEffect, useMemo, useState } from 'react';
 import {
   Alert, Box, Button, Card, CardContent, Chip, MenuItem, Stack, Table, TableBody, TableCell,
@@ -10,10 +10,35 @@ import LoadingSkeleton from '../components/common/LoadingSkeleton';
 import ErrorState from '../components/common/ErrorState';
 import EmptyState from '../components/common/EmptyState';
 import StatusBadge from '../components/common/StatusBadge';
+import PlcPlantSummaryPanel from '../components/plc/PlcPlantSummaryPanel';
+import PlcCycleConfigPanel from '../components/plc/PlcCycleConfigPanel';
+
+const SEMANTIC_ORDER = [
+  'plant', 'y0', 'y4', 'y1', 'y2', 'y3', 'x21', 'x22', 'x24', 'x25', 'x26', 'x27',
+  'x0', 'x1', 'x2', 'x3', 'x4', 'x5', 'x6', 'x7', 'x20', 'x23',
+  'm100', 'm101', 'm102', 'm103', 'm104', 'm105', 'm106', 'm107', 'm1', 'm0', 'm30',
+];
+
+function equipmentLabel(row) {
+  return row.name || row.equipment;
+}
+
+function sortEquipment(rows) {
+  return [...(rows || [])].sort((a, b) => {
+    const ai = SEMANTIC_ORDER.indexOf(String(a.equipment || '').toLowerCase());
+    const bi = SEMANTIC_ORDER.indexOf(String(b.equipment || '').toLowerCase());
+    if (ai === -1 && bi === -1) return String(a.equipment).localeCompare(String(b.equipment));
+    if (ai === -1) return 1;
+    if (bi === -1) return -1;
+    return ai - bi;
+  });
+}
 
 export default function PlcManagement() {
   const [plants, setPlants] = useState([]);
   const [rows, setRows] = useState([]);
+  const [summary, setSummary] = useState(null);
+  const [audit, setAudit] = useState([]);
   const [plantId, setPlantId] = useState('');
   const [error, setError] = useState('');
   const [info, setInfo] = useState('');
@@ -24,10 +49,17 @@ export default function PlcManagement() {
 
   const load = () => {
     setLoading(true);
-    Promise.all([plantAPI.getAll(), plcAPI.listEquipment(plantId || undefined)])
-      .then(([plantsRes, eqRes]) => {
+    Promise.all([
+      plantAPI.getAll(),
+      plantId ? plcAPI.listEquipment(plantId) : plcAPI.listEquipment(),
+      plantId ? plcAPI.plantSummary(plantId).catch(() => ({ data: { data: null } })) : Promise.resolve({ data: { data: null } }),
+      plantId ? plcAPI.listCommands({ plantId, limit: 40 }).catch(() => ({ data: { data: [] } })) : Promise.resolve({ data: { data: [] } }),
+    ])
+      .then(([plantsRes, eqRes, summaryRes, auditRes]) => {
         setPlants(plantsRes.data.data || []);
         setRows(eqRes.data.data || []);
+        setSummary(summaryRes.data.data || null);
+        setAudit(auditRes.data.data || []);
         setError('');
       })
       .catch((e) => setError(e.response?.data?.message || 'Failed to load PLC equipment'))
@@ -38,14 +70,26 @@ export default function PlcManagement() {
 
   useEffect(() => {
     const timer = setInterval(() => {
-      plcAPI.listEquipment(plantId || undefined)
-        .then(({ data }) => setRows(data.data || []))
-        .catch(() => {});
+      if (!plantId) {
+        plcAPI.listEquipment()
+          .then(({ data }) => setRows(data.data || []))
+          .catch(() => {});
+        return;
+      }
+      Promise.all([
+        plcAPI.listEquipment(plantId),
+        plcAPI.plantSummary(plantId).catch(() => ({ data: { data: null } })),
+        plcAPI.listCommands({ plantId, limit: 40 }).catch(() => ({ data: { data: [] } })),
+      ]).then(([eqRes, summaryRes, auditRes]) => {
+        setRows(eqRes.data.data || []);
+        setSummary(summaryRes.data.data || null);
+        setAudit(auditRes.data.data || []);
+      }).catch(() => {});
     }, 8000);
     return () => clearInterval(timer);
   }, [plantId]);
 
-  const send = async (row, command) => {
+  const send = async (row, command, extraPayload = {}) => {
     const key = `${row.deviceId}:${row.equipment}:${command.id}`;
     setPendingKey(key);
     setError('');
@@ -57,14 +101,13 @@ export default function PlcManagement() {
         equipment: row.equipment,
         commandId: command.id,
         status: command.payload?.status || command.id,
-        payload: command.payload || {},
+        payload: { ...(command.payload || {}), ...extraPayload },
       });
       const result = data.data;
       setInfo(data.message || (result.published
-        ? 'Command published. Reported status waits for device telemetry.'
+        ? 'Command published. Reported status waits for device telemetry / COMMAND_RESULT.'
         : 'Command stored. It was not published to MQTT.'));
-      const refreshed = await plcAPI.listEquipment(plantId || undefined);
-      setRows(refreshed.data.data || []);
+      load();
     } catch (e) {
       setError(e.response?.data?.message || 'Failed to send PLC command');
     } finally {
@@ -90,12 +133,14 @@ export default function PlcManagement() {
     );
   }
 
+  const displayRows = sortEquipment(rows).filter((row) => String(row.equipment).toLowerCase() !== 'plant');
+
   return (
     <Box>
       <PageHeader
         eyebrow="Control"
-        title="PLC equipment"
-        subtitle="Equipment and commands come from each device’s MQTT payload schema. Displayed status is the last reported telemetry, not the button click."
+        title="PLC plant"
+        subtitle="Semantic plant summary, equipment states, and authorized cycle timing via existing PLC V2 commands. Displayed status is last reported telemetry."
       />
       {error && <Alert severity="error" sx={{ mb: 2 }} onClose={() => setError('')}>{error}</Alert>}
       {info && <Alert severity="info" sx={{ mb: 2 }} onClose={() => setInfo('')}>{info}</Alert>}
@@ -114,36 +159,64 @@ export default function PlcManagement() {
         ))}
       </TextField>
 
-      <Card>
+      {plantId && (
+        <Card sx={{ mb: 2 }}>
+          <CardContent>
+            <PlcPlantSummaryPanel summary={summary} />
+          </CardContent>
+        </Card>
+      )}
+
+      {plantId && (
+        <Card sx={{ mb: 2 }}>
+          <CardContent>
+            <PlcCycleConfigPanel
+              summary={summary}
+              plantId={Number(plantId)}
+              onApplied={() => load()}
+            />
+          </CardContent>
+        </Card>
+      )}
+
+      <Card sx={{ mb: 2 }}>
         <CardContent>
-          {rows.length === 0 ? (
+          <Typography variant="h6" sx={{ mb: 1 }}>Equipment</Typography>
+          <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+            Main motor, blower, shredder, conveyor, star/delta and contactor feedback, physical inputs and remote requests.
+          </Typography>
+          {displayRows.length === 0 ? (
             <Typography color="text.secondary">
-              No PLC equipment yet. Register a PLC device in Control Center, save a telemetry schema, then publish MQTT telemetry.
+              No PLC equipment yet. Register a PLC hub, save a telemetry schema (protocolVersion 2.0), then wait for DISCOVERY/TELEMETRY.
             </Typography>
           ) : (
             <Table size="small">
               <TableHead>
                 <TableRow>
                   <TableCell>Equipment</TableCell>
-                  <TableCell>Reported status</TableCell>
+                  <TableCell>Reported</TableCell>
+                  <TableCell>Quality / mode</TableCell>
                   <TableCell>Device</TableCell>
-                  <TableCell>Plant</TableCell>
                   <TableCell>Pending</TableCell>
                   <TableCell>Last updated</TableCell>
                   <TableCell>Control</TableCell>
                 </TableRow>
               </TableHead>
               <TableBody>
-                {rows.map((row) => {
-                  const commands = row.commands?.length
-                    ? row.commands
+                {displayRows.map((row) => {
+                  const commands = (row.commands || []).filter((c) => !(c.parameters && Object.keys(c.parameters).length)
+                    && c.kind !== 'timing_commit');
+                  const mapped = commands.length
+                    ? commands
                     : [{ id: row.reportedStatus === 'ON' ? 'OFF' : 'ON', label: row.reportedStatus === 'ON' ? 'Turn OFF' : 'Turn ON', payload: { status: row.reportedStatus === 'ON' ? 'OFF' : 'ON' } }];
                   const busy = pendingKey.startsWith(`${row.deviceId}:${row.equipment}`) || Boolean(row.pendingStatus);
                   return (
                     <TableRow key={row.id || `${row.deviceId}-${row.equipment}`} hover>
                       <TableCell>
-                        <Typography variant="body2" fontWeight={600}>{row.equipment}</Typography>
-                        {row.configVersion ? <Typography variant="caption" color="text.secondary">schema v{row.configVersion}</Typography> : null}
+                        <Typography variant="body2" fontWeight={600}>{equipmentLabel(row)}</Typography>
+                        <Typography variant="caption" color="text.secondary">
+                          {row.equipment}{row.type ? ` · ${row.type}` : ''}{row.role ? ` · ${row.role}` : ''}
+                        </Typography>
                       </TableCell>
                       <TableCell>
                         {row.reportedStatus
@@ -151,11 +224,15 @@ export default function PlcManagement() {
                           : <Typography variant="body2" color="text.secondary">Not reported</Typography>}
                       </TableCell>
                       <TableCell>
+                        <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap>
+                          {row.quality && <Chip size="small" label={row.quality} />}
+                          {row.controlMode && <Chip size="small" variant="outlined" label={row.controlMode} />}
+                        </Stack>
+                      </TableCell>
+                      <TableCell>
                         <Typography variant="body2">{row.deviceName || row.deviceUid}</Typography>
                         <Typography variant="caption" color="text.secondary">{row.deviceUid}</Typography>
-                        {row.capability && <Chip size="small" sx={{ ml: 0.5 }} label={row.capability} />}
                       </TableCell>
-                      <TableCell>{row.plantName}</TableCell>
                       <TableCell>
                         {row.pendingStatus ? (
                           <Box>
@@ -174,7 +251,7 @@ export default function PlcManagement() {
                           <Typography variant="caption" color="text.secondary">Monitoring only</Typography>
                         ) : (
                           <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap>
-                            {commands.map((command) => (
+                            {mapped.map((command) => (
                               <Button
                                 key={command.id}
                                 size="small"
@@ -196,6 +273,49 @@ export default function PlcManagement() {
           )}
         </CardContent>
       </Card>
+
+      {plantId && (
+        <Card>
+          <CardContent>
+            <Typography variant="h6" sx={{ mb: 1 }}>Command audit trail</Typography>
+            <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+              Persisted plc_commands rows (submit / publish / ACK / REJECT). Reconnect does not rewrite PLC presets.
+            </Typography>
+            {audit.length === 0 ? (
+              <Typography color="text.secondary">No commands yet for this plant.</Typography>
+            ) : (
+              <Table size="small">
+                <TableHead>
+                  <TableRow>
+                    <TableCell>When</TableCell>
+                    <TableCell>Equipment</TableCell>
+                    <TableCell>Requested</TableCell>
+                    <TableCell>State</TableCell>
+                    <TableCell>Message id</TableCell>
+                    <TableCell>Error</TableCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
+                  {audit.map((cmd) => (
+                    <TableRow key={cmd.commandId}>
+                      <TableCell>{cmd.createdAt || '—'}</TableCell>
+                      <TableCell>{cmd.equipment}</TableCell>
+                      <TableCell>{cmd.requestedStatus}</TableCell>
+                      <TableCell><StatusBadge status={cmd.commandState} /></TableCell>
+                      <TableCell>
+                        <Typography variant="caption">{cmd.messageId}</Typography>
+                      </TableCell>
+                      <TableCell>
+                        <Typography variant="caption" color="error">{cmd.publishError || '—'}</Typography>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            )}
+          </CardContent>
+        </Card>
+      )}
     </Box>
   );
 }

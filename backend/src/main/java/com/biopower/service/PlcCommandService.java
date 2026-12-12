@@ -4,6 +4,7 @@ package com.biopower.service;
 import com.biopower.dto.request.PlcCommandRequest;
 import com.biopower.dto.response.PlcCommandResponse;
 import com.biopower.dto.response.PlcEquipmentResponse;
+import com.biopower.dto.response.PlcPlantSummaryResponse;
 import com.biopower.exception.BadRequestException;
 import com.biopower.exception.ResourceNotFoundException;
 import com.biopower.model.entity.Device;
@@ -25,6 +26,7 @@ import com.biopower.repository.PlcCommandRepository;
 import com.biopower.repository.PlcEquipmentRepository;
 import com.biopower.security.UserPrincipal;
 import com.biopower.util.PlcPayloadFields;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import lombok.RequiredArgsConstructor;
@@ -36,7 +38,11 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
 
 @Service
@@ -106,6 +112,149 @@ public class PlcCommandService {
         return List.copyOf(byKey.values());
     }
 
+    @Transactional(readOnly = true)
+    public PlcPlantSummaryResponse plantSummary(UserPrincipal principal, Long plantId) {
+        assertSuperAdmin(principal);
+        plantAccessService.assertCanAccessPlant(principal, plantId);
+        Plant plant = plantRepository.findById(plantId)
+                .orElseThrow(() -> new ResourceNotFoundException("Plant not found: " + plantId));
+        if (!plant.isPlcEnabled()) {
+            throw new AccessDeniedException("PLC is disabled for this plant");
+        }
+        List<PlcEquipmentResponse> equipment = listEquipment(principal, plantId);
+        PlcEquipmentResponse plantRow = equipment.stream()
+                .filter(row -> PlcIngestService.PLANT_EQUIPMENT_ID.equalsIgnoreCase(row.getEquipment()))
+                .findFirst()
+                .orElse(null);
+        Device hub = deviceRepository.findByPlantId(plantId).stream()
+                .filter(d -> DeviceCapability.of(d.getDeviceKind()) == DeviceCapability.PLC
+                        || d.getDeviceKind() == DeviceKind.ESP_HUB)
+                .findFirst()
+                .orElse(null);
+        if (plantRow == null && hub != null) {
+            plantRow = equipment.stream()
+                    .filter(row -> hub.getId().equals(row.getDeviceId()))
+                    .findFirst()
+                    .orElse(null);
+        }
+        JsonNode params = plantRow == null ? null : plantRow.getParameters();
+        JsonNode plc = params != null && params.has("plc") ? params.get("plc") : params;
+        JsonNode timing = params != null && params.has("timing") ? params.get("timing") : null;
+
+        String machine = firstText(plc, "machineStatus", plantRow == null ? null : plantRow.getReportedStatus());
+        String mode = firstText(plc, "operatingMode", text(params, "controlMode"));
+        String cpu = firstText(plc, "cpuStatus");
+        String quality = firstText(plc, "quality", text(params, "quality"));
+        String eStop = firstText(plc, "emergencyStop", text(params, "emergencyStop"));
+        String remote = firstText(plc, "remoteAvailability", text(params, "remoteAvailability"));
+        boolean connected = plc != null && plc.has("connected")
+                ? plc.get("connected").asBoolean(false)
+                : (plantRow != null && plantRow.getReportedAt() != null);
+
+        List<Map<String, Object>> cycleOps = new ArrayList<>();
+        if (hub != null) {
+            DevicePayloadConfig config = payloadConfigRepository
+                    .findFirstByDeviceIdAndActiveTrueOrderByVersionDesc(hub.getId())
+                    .orElse(null);
+            if (config != null) {
+                PlcSchema schema = plcSchemaService.parse(config.getSchemaJson());
+                if (schema.getEquipment() != null) {
+                    for (PlcSchema.Equipment eq : schema.getEquipment()) {
+                        if (eq.getCommands() == null) {
+                            continue;
+                        }
+                        for (PlcSchema.Command cmd : eq.getCommands()) {
+                            if (cmd.getParameters() != null && !cmd.getParameters().isEmpty()
+                                    || "timing_commit".equalsIgnoreCase(cmd.getKind())) {
+                                Map<String, Object> op = new LinkedHashMap<>();
+                                op.put("equipment", eq.getId());
+                                op.put("equipmentName", eq.getName() == null ? eq.getId() : eq.getName());
+                                op.put("deviceId", hub.getId());
+                                op.put("id", cmd.getId());
+                                op.put("label", cmd.getLabel() == null ? cmd.getId() : cmd.getLabel());
+                                op.put("kind", cmd.getKind());
+                                op.put("parameters", cmd.getParameters());
+                                cycleOps.add(op);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        String fault = equipment.stream()
+                .filter(row -> row.getEquipment() != null && (
+                        row.getEquipment().contains("fault")
+                                || "m0".equalsIgnoreCase(row.getEquipment())
+                                || "y22".equalsIgnoreCase(row.getEquipment())))
+                .map(PlcEquipmentResponse::getReportedStatus)
+                .findFirst()
+                .orElse("UNKNOWN");
+        String mpcb = equipment.stream()
+                .filter(row -> row.getEquipment() != null && (
+                        "x20".equalsIgnoreCase(row.getEquipment())
+                                || row.getEquipment().contains("mpcb")))
+                .map(PlcEquipmentResponse::getReportedStatus)
+                .findFirst()
+                .orElse("UNKNOWN");
+
+        return PlcPlantSummaryResponse.builder()
+                .plantId(plantId)
+                .plantName(plant.getPlantName())
+                .deviceId(hub == null ? (plantRow == null ? null : plantRow.getDeviceId()) : hub.getId())
+                .deviceUid(hub == null ? (plantRow == null ? null : plantRow.getDeviceUid()) : hub.getDeviceUid())
+                .deviceName(hub == null ? (plantRow == null ? null : plantRow.getDeviceName()) : hub.getDeviceName())
+                .plcEnabled(true)
+                .plcCommunication(connected ? "UP" : "DOWN")
+                .cpuStatus(cpu == null ? "UNKNOWN" : cpu.toUpperCase(Locale.ROOT))
+                .automaticCycleActive("RUNNING".equalsIgnoreCase(machine)
+                        || equipment.stream().anyMatch(row ->
+                        "y5".equalsIgnoreCase(row.getEquipment()) && "ON".equalsIgnoreCase(row.getReportedStatus()))
+                        || equipment.stream().anyMatch(row ->
+                        "m1".equalsIgnoreCase(row.getEquipment()) && "ON".equalsIgnoreCase(row.getReportedStatus())))
+                .operatingMode(mode == null ? "UNKNOWN" : mode.toUpperCase(Locale.ROOT))
+                .machineStatus(machine == null ? "UNKNOWN" : machine.toUpperCase(Locale.ROOT))
+                .faultStatus(fault)
+                .mpcbStatus(mpcb)
+                .eStopStatus(eStop == null ? "UNKNOWN" : eStop.toUpperCase(Locale.ROOT))
+                .dataQuality(quality == null ? "UNKNOWN" : quality.toUpperCase(Locale.ROOT))
+                .lastUpdate(plantRow == null ? null : plantRow.getReportedAt())
+                .localControlAvailability("AVAILABLE")
+                .cloudControlAvailability(remote == null ? "UNKNOWN" : remote.toUpperCase(Locale.ROOT))
+                .remoteAvailability(remote == null ? "UNKNOWN" : remote.toUpperCase(Locale.ROOT))
+                .timing(timing)
+                .equipment(equipment)
+                .cycleOperations(cycleOps)
+                .build();
+    }
+
+    @Transactional(readOnly = true)
+    public List<PlcCommandResponse> listCommands(UserPrincipal principal, Long plantId, Long deviceId, int limit) {
+        assertSuperAdmin(principal);
+        if (plantId == null && deviceId == null) {
+            throw new BadRequestException("plantId or deviceId is required");
+        }
+        int capped = Math.min(Math.max(limit, 1), 200);
+        List<PlcCommand> rows;
+        if (deviceId != null) {
+            Device device = deviceRepository.findById(deviceId)
+                    .orElseThrow(() -> new ResourceNotFoundException("Device not found: " + deviceId));
+            plantAccessService.assertCanAccessDevice(principal, device);
+            if (plantId != null && !plantId.equals(device.getPlantId())) {
+                throw new AccessDeniedException("Device does not belong to this plant");
+            }
+            rows = plcCommandRepository.findByDeviceIdOrderByCreatedAtDesc(deviceId).stream()
+                    .limit(capped)
+                    .toList();
+        } else {
+            plantAccessService.assertCanAccessPlant(principal, plantId);
+            rows = plcCommandRepository.findByPlantIdOrderByCreatedAtDesc(plantId).stream()
+                    .limit(capped)
+                    .toList();
+        }
+        return rows.stream().map(this::toCommandResponse).toList();
+    }
+
     @Transactional
     public PlcCommandResponse sendCommand(PlcCommandRequest request, UserPrincipal principal) {
         assertSuperAdmin(principal);
@@ -133,6 +282,8 @@ public class PlcCommandService {
         PlcSchema schema = config == null ? null : plcSchemaService.parse(config.getSchemaJson());
         String status;
         String commandId = request.getCommandId();
+        PlcSchema.Command defined = null;
+        Map<String, Object> commandParams = extractCommandParameters(request.getPayload());
         if (schema != null && schema.getEquipment() != null && !schema.getEquipment().isEmpty()) {
             if (commandId == null || commandId.isBlank()) {
                 commandId = request.getStatus();
@@ -140,17 +291,26 @@ public class PlcCommandService {
             if (commandId == null || commandId.isBlank()) {
                 throw new BadRequestException("commandId is required for this PLC schema");
             }
-            PlcSchema.Command defined = plcSchemaService.requireCommand(schema, equipment, commandId);
+            defined = plcSchemaService.requireCommand(schema, equipment, commandId);
+            if (defined.getParameters() != null && !defined.getParameters().isEmpty()) {
+                plcSchemaService.validateCommandParameters(defined, commandParams);
+            }
             status = PlcPayloadFields.normalizeStatus(
                     request.getStatus() != null && !request.getStatus().isBlank()
                             ? request.getStatus()
-                            : commandId);
+                            : (defined.getParameters() != null && !defined.getParameters().isEmpty()
+                            ? "APPLY"
+                            : commandId));
             if (defined.getPayload() != null && defined.getPayload().containsKey("status")
-                    && defined.getPayload().get("status") != null) {
+                    && defined.getPayload().get("status") != null
+                    && (defined.getParameters() == null || defined.getParameters().isEmpty())) {
                 status = PlcPayloadFields.normalizeStatus(String.valueOf(defined.getPayload().get("status")));
             }
         } else {
-            status = PlcPayloadFields.normalizeStatus(request.getStatus());
+            status = PlcPayloadFields.normalizeStatus(
+                    request.getStatus() != null && !request.getStatus().isBlank()
+                            ? request.getStatus()
+                            : (commandParams.isEmpty() ? "ON" : "APPLY"));
         }
 
         PlcEquipment row = plcEquipmentRepository.findByDeviceIdAndEquipment(device.getId(), equipment)
@@ -173,7 +333,10 @@ public class PlcCommandService {
                 device.getTenantId(),
                 device.getPlantId(),
                 device.getDeviceUid());
-        String payload = buildPayload(device, equipment, status, messageId, commandId, request.getPayload(), schema, config);
+        boolean useV2 = shouldUseProtocolV2(schema, defined, commandParams, request.getPayload());
+        String payload = useV2
+                ? buildV2Payload(device, equipment, status, messageId, commandId, defined, commandParams, request.getPayload(), config)
+                : buildPayload(device, equipment, status, messageId, commandId, request.getPayload(), schema, config);
         String excerpt = payload.length() > 512 ? payload.substring(0, 512) : payload;
 
         PlcCommand command = plcCommandRepository.save(PlcCommand.builder()
@@ -230,6 +393,138 @@ public class PlcCommandService {
                 .publishError(command.getPublishError())
                 .createdAt(command.getCreatedAt())
                 .build();
+    }
+
+    private boolean shouldUseProtocolV2(PlcSchema schema, PlcSchema.Command defined,
+                                        Map<String, Object> commandParams, Map<String, Object> extra) {
+        if (plcSchemaService.isProtocolV2(schema)) {
+            return true;
+        }
+        if (defined != null && defined.getParameters() != null && !defined.getParameters().isEmpty()) {
+            return true;
+        }
+        if (defined != null && "timing_commit".equalsIgnoreCase(defined.getKind())) {
+            return true;
+        }
+        if (!commandParams.isEmpty()) {
+            return true;
+        }
+        if (extra != null && ("2.0".equals(String.valueOf(extra.get("schemaVersion")))
+                || "COMMAND".equalsIgnoreCase(String.valueOf(extra.get("messageType"))))) {
+            return true;
+        }
+        return false;
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> extractCommandParameters(Map<String, Object> payload) {
+        if (payload == null || payload.isEmpty()) {
+            return Map.of();
+        }
+        Object nested = payload.get("parameters");
+        if (nested instanceof Map<?, ?> map) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            map.forEach((k, v) -> out.put(String.valueOf(k), v));
+            return out;
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        for (Map.Entry<String, Object> entry : payload.entrySet()) {
+            String key = entry.getKey();
+            if (List.of("status", "schemaVersion", "messageType", "equipmentId", "operation",
+                    "commandId", "deviceId", "plantId", "tenantId", "messageId", "timestamp").contains(key)) {
+                continue;
+            }
+            out.put(key, entry.getValue());
+        }
+        return out;
+    }
+
+    private String buildV2Payload(Device device, String equipment, String status, String messageId,
+                                  String commandId, PlcSchema.Command defined,
+                                  Map<String, Object> commandParams, Map<String, Object> extra,
+                                  DevicePayloadConfig config) {
+        ObjectNode root = objectMapper.createObjectNode();
+        root.put("schemaVersion", "2.0");
+        root.put("messageType", "COMMAND");
+        root.put("deviceId", device.getDeviceUid());
+        root.put("plantId", device.getPlantId());
+        if (device.getTenantId() != null) {
+            root.put("tenantId", device.getTenantId().toString());
+        }
+        root.put("messageId", messageId);
+        root.put("timestamp", DateTimeFormatter.ISO_INSTANT.format(java.time.Instant.now().atOffset(ZoneOffset.UTC)));
+        root.put("equipmentId", equipment);
+        // Legacy fields retained for older backends/hubs that still key on equipment/status.
+        root.put("equipment", equipment);
+        root.put("status", status);
+        if (commandId != null && !commandId.isBlank()) {
+            root.put("commandId", commandId);
+            ObjectNode operation = root.putObject("operation");
+            operation.put("id", commandId);
+            if (defined != null && defined.getLabel() != null) {
+                operation.put("label", defined.getLabel());
+            }
+            if (defined != null && defined.getKind() != null) {
+                operation.put("kind", defined.getKind());
+            }
+        }
+        ObjectNode parametersNode = root.putObject("parameters");
+        Map<String, PlcSchema.Parameter> defs = defined == null || defined.getParameters() == null
+                ? Map.of()
+                : defined.getParameters();
+        if (!defs.isEmpty()) {
+            for (Map.Entry<String, PlcSchema.Parameter> entry : defs.entrySet()) {
+                Object raw = commandParams.get(entry.getKey());
+                Double number = PlcSchemaService.toNumber(raw);
+                if (number == null) {
+                    continue;
+                }
+                ObjectNode param = parametersNode.putObject(entry.getKey());
+                if (number == Math.rint(number) && !Double.isInfinite(number)) {
+                    param.put("value", number.longValue());
+                } else {
+                    param.put("value", number);
+                }
+                if (entry.getValue().getDataType() != null) {
+                    param.put("dataType", entry.getValue().getDataType());
+                }
+                if (entry.getValue().getUnit() != null) {
+                    param.put("unit", entry.getValue().getUnit());
+                }
+            }
+        } else {
+            commandParams.forEach((key, value) -> {
+                Double number = PlcSchemaService.toNumber(value);
+                if (number != null) {
+                    ObjectNode param = parametersNode.putObject(key);
+                    if (number == Math.rint(number) && !Double.isInfinite(number)) {
+                        param.put("value", number.longValue());
+                    } else {
+                        param.put("value", number);
+                    }
+                    param.put("dataType", "number");
+                } else {
+                    parametersNode.set(key, objectMapper.valueToTree(value));
+                }
+            });
+        }
+        if (defined != null && defined.getPayload() != null) {
+            defined.getPayload().forEach((key, value) -> {
+                if (!"status".equals(key) || parametersNode.isEmpty()) {
+                    root.set(key, objectMapper.valueToTree(value));
+                }
+            });
+        }
+        if (extra != null) {
+            extra.forEach((key, value) -> {
+                if ("parameters".equals(key) || "operation".equals(key) || "schemaVersion".equals(key)
+                        || "messageType".equals(key)) {
+                    return;
+                }
+                root.set(key, objectMapper.valueToTree(value));
+            });
+        }
+        return root.toString();
     }
 
     private String buildPayload(Device device, String equipment, String status, String messageId,
@@ -294,9 +589,35 @@ public class PlcCommandService {
                 java.util.Map<String, Object> map = new java.util.LinkedHashMap<>();
                 map.put("id", cmd.getId());
                 map.put("label", cmd.getLabel() == null ? cmd.getId() : cmd.getLabel());
+                map.put("kind", cmd.getKind());
                 map.put("payload", cmd.getPayload());
+                map.put("parameters", cmd.getParameters());
                 return map;
             }).toList();
+        } else if (row.getParameters() != null && row.getParameters().has("supportedOperations")
+                && row.getParameters().get("supportedOperations").isArray()) {
+            commands = new ArrayList<>();
+            for (JsonNode op : row.getParameters().get("supportedOperations")) {
+                Map<String, Object> map = new LinkedHashMap<>();
+                map.put("id", text(op, "id"));
+                map.put("label", firstText(op, "label", "name", "id"));
+                map.put("kind", text(op, "kind"));
+                if (op.has("parameters")) {
+                    map.put("parameters", objectMapper.convertValue(op.get("parameters"), Map.class));
+                }
+                map.put("payload", Map.of());
+                commands.add(map);
+            }
+        }
+        String quality = text(row.getParameters(), "quality");
+        String controlMode = text(row.getParameters(), "controlMode");
+        String name = def == null ? null : def.getName();
+        String type = def == null ? null : def.getType();
+        if (name == null) {
+            name = text(row.getParameters(), "name");
+        }
+        if (type == null) {
+            type = text(row.getParameters(), "type");
         }
         return PlcEquipmentResponse.builder()
                 .id(row.getId())
@@ -309,6 +630,11 @@ public class PlcCommandService {
                 .deviceKind(device != null && device.getDeviceKind() != null ? device.getDeviceKind().name() : null)
                 .capability(device == null ? null : DeviceCapability.of(device.getDeviceKind()).name())
                 .equipment(row.getEquipment())
+                .name(name)
+                .type(type)
+                .role(def == null ? null : def.getRole())
+                .quality(quality)
+                .controlMode(controlMode)
                 .parameters(row.getParameters())
                 .commands(commands)
                 .configVersion(row.getConfigVersion())
@@ -324,6 +650,27 @@ public class PlcCommandService {
                 .build();
     }
 
+    private PlcCommandResponse toCommandResponse(PlcCommand command) {
+        Device device = deviceRepository.findById(command.getDeviceId()).orElse(null);
+        return PlcCommandResponse.builder()
+                .commandId(command.getId())
+                .plantId(command.getPlantId())
+                .deviceId(command.getDeviceId())
+                .deviceUid(device == null ? null : device.getDeviceUid())
+                .equipment(command.getEquipment())
+                .requestedStatus(command.getRequestedStatus())
+                .commandState(command.getCommandState())
+                .messageId(command.getMessageId())
+                .writeTopic(command.getWriteTopic())
+                .published(command.getCommandState() == PlcCommandState.PUBLISHED
+                        || command.getCommandState() == PlcCommandState.ACKNOWLEDGED
+                        || command.getCommandState() == PlcCommandState.REJECTED
+                        || command.getCommandState() == PlcCommandState.FAILED)
+                .publishError(command.getPublishError())
+                .createdAt(command.getCreatedAt())
+                .build();
+    }
+
     private void assertSuperAdmin(UserPrincipal principal) {
         if (!plantAccessService.isSuperAdmin(principal)) {
             throw new AccessDeniedException("Only Super Admin can access PLC management");
@@ -336,5 +683,25 @@ public class PlcCommandService {
             return null;
         }
         return error.length() > 512 ? error.substring(0, 512) : error;
+    }
+
+    private static String text(JsonNode root, String field) {
+        return root != null && root.has(field) && !root.get(field).isNull() ? root.get(field).asText() : null;
+    }
+
+    private static String firstText(JsonNode root, String... fields) {
+        if (root == null) {
+            return null;
+        }
+        for (String field : fields) {
+            if (field == null) {
+                continue;
+            }
+            String value = text(root, field);
+            if (value != null && !value.isBlank()) {
+                return value;
+            }
+        }
+        return null;
     }
 }

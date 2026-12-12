@@ -1,0 +1,85 @@
+{
+  "schemaVersion": 2,
+  "protocolVersion": "2.0",
+  "equipment": [
+    {
+      "id": "plant",
+      "name": "OWC500 plant",
+      "type": "PLANT",
+      "fields": [
+        { "key": "status", "type": "enum", "required": true, "values": ["RUNNING", "STOPPED", "FAULT", "UNKNOWN"] },
+        { "key": "controlMode", "type": "enum", "required": false, "values": ["AUTO", "MANUAL", "UNKNOWN"] },
+        { "key": "cpuStatus", "type": "enum", "required": false, "values": ["RUN", "STOP", "UNKNOWN"] },
+        { "key": "quality", "type": "enum", "required": false, "values": ["GOOD", "STALE", "FAILED", "UNKNOWN"] },
+        { "key": "emergencyStop", "type": "enum", "required": false, "values": ["ACTIVE", "INACTIVE", "UNKNOWN"] }
+      ],
+      "commands": []
+    },
+    {
+      "id": "cycle",
+      "name": "Cycle timings",
+      "type": "TIMING",
+      "fields": [
+        { "key": "status", "type": "enum", "required": false, "values": ["IDLE", "PENDING", "ACCEPTED", "REJECTED", "MONITOR"] }
+      ],
+      "commands": [
+        {
+          "id": "set_cycle",
+          "label": "Commit cycle timings",
+          "kind": "timing_commit",
+          "payload": {},
+          "parameters": {
+            "mainOn": { "dataType": "number", "unit": "100ms", "displayUnit": "s", "rawScale": 10, "min": 150, "max": 18000, "required": true, "label": "Main ON" },
+            "mainOff": { "dataType": "number", "unit": "min", "displayUnit": "min", "rawScale": 1, "min": 5, "max": 240, "required": true, "label": "Main OFF" },
+            "blowOn": { "dataType": "number", "unit": "100ms", "displayUnit": "s", "rawScale": 10, "min": 100, "max": 18000, "required": true, "label": "Blower ON" },
+            "blowOff": { "dataType": "number", "unit": "100ms", "displayUnit": "s", "rawScale": 10, "min": 600, "max": 30000, "required": true, "label": "Blower OFF" }
+          }
+        }
+      ]
+    },
+    {
+      "id": "y0",
+      "name": "Main motor",
+      "type": "OUTPUT_MONITOR",
+      "fields": [{ "key": "status", "type": "enum", "required": true, "values": ["ON", "OFF", "UNKNOWN"] }],
+      "commands": []
+    },
+    {
+      "id": "y4",
+      "name": "Blower",
+      "type": "OUTPUT_MONITOR",
+      "fields": [{ "key": "status", "type": "enum", "required": true, "values": ["ON", "OFF", "UNKNOWN"] }],
+      "commands": []
+    },
+    {
+      "id": "y1",
+      "name": "Shredder forward",
+      "type": "OUTPUT_MONITOR",
+      "fields": [{ "key": "status", "type": "enum", "required": true, "values": ["ON", "OFF", "UNKNOWN"] }],
+      "commands": []
+    },
+    {
+      "id": "y3",
+      "name": "Conveyor",
+      "type": "OUTPUT_MONITOR",
+      "fields": [{ "key": "status", "type": "enum", "required": true, "values": ["ON", "OFF", "UNKNOWN"] }],
+      "commands": []
+    },
+    {
+      "id": "x22",
+      "name": "Star/delta feedback",
+      "type": "DIGITAL_INPUT",
+      "fields": [{ "key": "status", "type": "enum", "required": true, "values": ["ON", "OFF", "UNKNOWN"] }],
+      "commands": []
+    },
+    {
+      "id": "m100",
+      "name": "Remote auto start",
+      "type": "generic",
+      "fields": [{ "key": "status", "type": "enum", "required": true, "values": ["ON", "OFF", "UNKNOWN"] }],
+      "commands": [
+        { "id": "PULSE", "label": "Pulse start", "kind": "coil", "payload": { "status": "ON" }, "parameters": {} }
+      ]
+    }
+  ]
+}

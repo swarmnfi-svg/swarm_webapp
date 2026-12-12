@@ -35,12 +35,15 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 
 @Service
 @RequiredArgsConstructor
 @Slf4j
 public class PlcIngestService {
+
+    public static final String PLANT_EQUIPMENT_ID = "plant";
 
     private final DeviceRepository deviceRepository;
     private final PlcEquipmentRepository plcEquipmentRepository;
@@ -55,7 +58,7 @@ public class PlcIngestService {
         assertPlcCapable(device);
         String equipment = PlcPayloadFields.normalizeEquipment(report.getEquipment());
         String status = report.getStatus() == null || report.getStatus().isBlank()
-                ? null
+                ? "MONITOR"
                 : PlcPayloadFields.normalizeStatus(report.getStatus());
         return persist(device, report, equipment, status, report.getParameters());
     }
@@ -63,30 +66,47 @@ public class PlcIngestService {
     @Transactional
     public void ingestPayload(Device device, JsonNode root, String topic) {
         assertPlcCapable(device);
+        String messageType = text(root, "messageType");
+        if (messageType != null && "COMMAND_RESULT".equalsIgnoreCase(messageType.trim())) {
+            acknowledgeCommandResult(device, root, topic);
+            return;
+        }
         DevicePayloadConfig config = payloadConfigRepository
                 .findFirstByDeviceIdAndActiveTrueOrderByVersionDesc(device.getId())
                 .orElse(null);
         PlcSchema schema = config == null ? null : plcSchemaService.parse(config.getSchemaJson());
-        if (schema != null && schema.getEquipment() != null && !schema.getEquipment().isEmpty()) {
+        List<JsonNode> items = plcSchemaService.extractEquipmentNodes(root);
+        if (schema != null && schema.getEquipment() != null && !schema.getEquipment().isEmpty()
+                && !items.isEmpty()
+                && messageType != null
+                && !"DISCOVERY".equalsIgnoreCase(messageType)) {
             List<String> errors = plcSchemaService.validateTelemetry(schema, root);
             if (!errors.isEmpty()) {
                 throw new BadRequestException(String.join("; ", errors));
             }
         }
-        List<JsonNode> items = schema == null
-                ? List.of()
-                : plcSchemaService.extractEquipmentNodes(root);
         if (items.isEmpty()) {
+            String equipment = text(root, "equipment");
+            if (equipment == null || equipment.isBlank()) {
+                equipment = text(root, "equipmentId");
+            }
+            if (equipment == null || equipment.isBlank()) {
+                if (root.has("plc") || root.has("timing")) {
+                    equipment = PLANT_EQUIPMENT_ID;
+                } else {
+                    throw new BadRequestException("PLC telemetry requires equipment");
+                }
+            }
             ingest(Report.builder()
                     .transport(IngestTransport.MQTT)
                     .plantId(device.getPlantId())
                     .deviceUid(device.getDeviceUid())
-                    .equipment(text(root, "equipment"))
-                    .status(text(root, "status"))
+                    .equipment(equipment)
+                    .status(defaultStatus(root, text(root, "status"), messageType))
                     .messageId(text(root, "messageId"))
                     .topic(topic)
                     .schemaVersion(text(root, "schemaVersion"))
-                    .parameters(parametersFrom(root))
+                    .parameters(enrichPlantParameters(parametersFrom(root), root))
                     .configVersion(config == null ? null : config.getVersion())
                     .build());
             return;
@@ -95,19 +115,173 @@ public class PlcIngestService {
             String equipmentId = item.hasNonNull("id")
                     ? item.get("id").asText()
                     : text(item, "equipment");
+            JsonNode parameters = item;
+            if (PLANT_EQUIPMENT_ID.equalsIgnoreCase(equipmentId)) {
+                parameters = enrichPlantParameters(item.deepCopy(), root);
+            }
             ingest(Report.builder()
                     .transport(IngestTransport.MQTT)
                     .plantId(device.getPlantId())
                     .deviceUid(device.getDeviceUid())
                     .equipment(equipmentId)
-                    .status(text(item, "status") != null ? text(item, "status") : text(root, "status"))
+                    .status(defaultStatus(item, text(item, "status") != null ? text(item, "status") : text(root, "status"),
+                            messageType))
                     .messageId(text(root, "messageId"))
                     .topic(topic)
                     .schemaVersion(text(root, "schemaVersion"))
-                    .parameters(item)
+                    .parameters(parameters)
                     .configVersion(config == null ? null : config.getVersion())
                     .build());
         }
+        if (!items.stream().anyMatch(item ->
+                PLANT_EQUIPMENT_ID.equalsIgnoreCase(equipmentIdOf(item)))
+                && (root.has("plc") || root.has("timing"))) {
+            ingest(Report.builder()
+                    .transport(IngestTransport.MQTT)
+                    .plantId(device.getPlantId())
+                    .deviceUid(device.getDeviceUid())
+                    .equipment(PLANT_EQUIPMENT_ID)
+                    .status(defaultStatus(root, text(root.path("plc"), "machineStatus"), messageType))
+                    .messageId(text(root, "messageId"))
+                    .topic(topic)
+                    .schemaVersion(text(root, "schemaVersion"))
+                    .parameters(enrichPlantParameters(objectMapper.createObjectNode(), root))
+                    .configVersion(config == null ? null : config.getVersion())
+                    .build());
+        }
+    }
+
+    @Transactional
+    public void acknowledgeCommandResult(Device device, JsonNode root, String topic) {
+        assertPlcCapable(device);
+        String inReplyTo = text(root, "inReplyTo");
+        if (inReplyTo == null || inReplyTo.isBlank()) {
+            throw new BadRequestException("COMMAND_RESULT requires inReplyTo");
+        }
+        PlcCommand command = plcCommandRepository.findByMessageId(inReplyTo.trim())
+                .orElse(null);
+        if (command == null || !command.getDeviceId().equals(device.getId())) {
+            log.info("Ignoring COMMAND_RESULT for unknown messageId={} device={}",
+                    inReplyTo, device.getDeviceUid());
+            return;
+        }
+        String result = text(root, "result");
+        String normalized = result == null ? "" : result.trim().toUpperCase(Locale.ROOT);
+        LocalDateTime now = LocalDateTime.now();
+        PlcCommandState state = switch (normalized) {
+            case "EXECUTED", "ACCEPTED", "ACKNOWLEDGED" -> PlcCommandState.ACKNOWLEDGED;
+            case "REJECTED" -> PlcCommandState.REJECTED;
+            case "FAILED" -> PlcCommandState.FAILED;
+            case "PENDING" -> PlcCommandState.PUBLISHED;
+            default -> PlcCommandState.ACKNOWLEDGED;
+        };
+        command.setCommandState(state);
+        if (state == PlcCommandState.ACKNOWLEDGED
+                || state == PlcCommandState.REJECTED
+                || state == PlcCommandState.FAILED) {
+            command.setAcknowledgedAt(now);
+        }
+        if (state == PlcCommandState.REJECTED || state == PlcCommandState.FAILED) {
+            String err = errorMessage(root);
+            command.setPublishError(trimError(err));
+        }
+        plcCommandRepository.save(command);
+
+        plcEquipmentRepository.findByDeviceIdAndEquipment(device.getId(), command.getEquipment())
+                .ifPresent(row -> {
+                    if (command.getId().equals(row.getPendingCommandId())
+                            || (row.getPendingStatus() != null
+                            && row.getPendingStatus().equalsIgnoreCase(command.getRequestedStatus()))) {
+                        if (state == PlcCommandState.ACKNOWLEDGED) {
+                            row.setPendingStatus(null);
+                            row.setPendingCommandId(null);
+                            row.setPendingSince(null);
+                            row.setLastCommandError(null);
+                        } else if (state == PlcCommandState.REJECTED || state == PlcCommandState.FAILED) {
+                            row.setPendingStatus(null);
+                            row.setPendingCommandId(null);
+                            row.setPendingSince(null);
+                            row.setLastCommandError(trimError(errorMessage(root)));
+                        }
+                        ObjectNode params = row.getParameters() != null && row.getParameters().isObject()
+                                ? (ObjectNode) row.getParameters().deepCopy()
+                                : objectMapper.createObjectNode();
+                        params.set("lastCommandResult", root);
+                        row.setParameters(params);
+                        row.setLastTopic(topic);
+                        plcEquipmentRepository.save(row);
+                    }
+                });
+
+        if (PLANT_EQUIPMENT_ID.equalsIgnoreCase(command.getEquipment()) || root.has("timing")) {
+            mergeTimingResultOntoPlant(device, root, topic);
+        }
+        device.setLastSeenAt(Instant.now());
+        deviceRepository.save(device);
+        log.info("PLC COMMAND_RESULT device={} messageId={} result={}",
+                device.getDeviceUid(), inReplyTo, normalized);
+    }
+
+    private void mergeTimingResultOntoPlant(Device device, JsonNode root, String topic) {
+        PlcEquipment plant = plcEquipmentRepository
+                .findByDeviceIdAndEquipment(device.getId(), PLANT_EQUIPMENT_ID)
+                .orElseGet(() -> PlcEquipment.builder()
+                        .tenantId(device.getTenantId())
+                        .plantId(device.getPlantId())
+                        .deviceId(device.getId())
+                        .equipment(PLANT_EQUIPMENT_ID)
+                        .reportedStatus("MONITOR")
+                        .build());
+        ObjectNode params = plant.getParameters() != null && plant.getParameters().isObject()
+                ? (ObjectNode) plant.getParameters().deepCopy()
+                : objectMapper.createObjectNode();
+        if (root.has("timing")) {
+            params.set("timing", root.get("timing"));
+        }
+        params.set("lastCommandResult", root);
+        plant.setParameters(params);
+        plant.setReportedAt(LocalDateTime.now());
+        plant.setLastTopic(topic);
+        plcEquipmentRepository.save(plant);
+    }
+
+    private JsonNode enrichPlantParameters(JsonNode base, JsonNode root) {
+        ObjectNode copy = base != null && base.isObject()
+                ? (ObjectNode) base.deepCopy()
+                : objectMapper.createObjectNode();
+        if (root != null && root.has("plc")) {
+            copy.set("plc", root.get("plc"));
+        }
+        if (root != null && root.has("timing")) {
+            copy.set("timing", root.get("timing"));
+        }
+        if (root != null && root.has("messageType")) {
+            copy.put("messageType", root.get("messageType").asText());
+        }
+        return copy;
+    }
+
+    private String defaultStatus(JsonNode source, String explicit, String messageType) {
+        if (explicit != null && !explicit.isBlank()) {
+            return explicit;
+        }
+        if (messageType != null && "DISCOVERY".equalsIgnoreCase(messageType)) {
+            return "DISCOVERED";
+        }
+        if (source != null && source.hasNonNull("actualState")) {
+            return source.get("actualState").asText();
+        }
+        return "MONITOR";
+    }
+
+    private String equipmentIdOf(JsonNode item) {
+        if (item == null) {
+            return null;
+        }
+        if (item.hasNonNull("id")) {
+            return item.get("id").asText();
+        }
+        return text(item, "equipment");
     }
 
     private PlcEquipment persist(Device device, Report report, String equipment, String status, JsonNode parameters) {
@@ -220,7 +394,7 @@ public class PlcIngestService {
         root.fields().forEachRemaining(entry -> {
             String key = entry.getKey();
             if (!List.of("schemaVersion", "deviceId", "plantId", "tenantId", "messageId", "timestamp",
-                    "readings", "commandId").contains(key)) {
+                    "readings", "commandId", "messageType").contains(key)) {
                 copy.set(key, entry.getValue());
             }
         });
@@ -229,6 +403,31 @@ public class PlcIngestService {
 
     private String text(JsonNode root, String field) {
         return root != null && root.has(field) && !root.get(field).isNull() ? root.get(field).asText() : null;
+    }
+
+    private String errorMessage(JsonNode root) {
+        JsonNode error = root == null ? null : root.get("error");
+        if (error != null && error.isObject()) {
+            String code = text(error, "code");
+            String message = text(error, "message");
+            if (code != null && message != null) {
+                return code + ": " + message;
+            }
+            if (message != null) {
+                return message;
+            }
+            if (code != null) {
+                return code;
+            }
+        }
+        return text(root, "result");
+    }
+
+    private static String trimError(String error) {
+        if (error == null) {
+            return null;
+        }
+        return error.length() > 512 ? error.substring(0, 512) : error;
     }
 
     public static String writeTopic(String template, UUID tenantId, Long plantId, String deviceUid) {
