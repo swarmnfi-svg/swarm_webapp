@@ -12,9 +12,10 @@ import EmptyState from '../components/common/EmptyState';
 import StatusBadge from '../components/common/StatusBadge';
 import PlcPlantSummaryPanel from '../components/plc/PlcPlantSummaryPanel';
 import PlcCycleConfigPanel from '../components/plc/PlcCycleConfigPanel';
+import PlcArmAuthorityPanel from '../components/plc/PlcArmAuthorityPanel';
 
 const SEMANTIC_ORDER = [
-  'plant', 'y0', 'y4', 'y1', 'y2', 'y3', 'x21', 'x22', 'x24', 'x25', 'x26', 'x27',
+  'plant', 'authority', 'y0', 'y4', 'y1', 'y2', 'y3', 'x21', 'x22', 'x24', 'x25', 'x26', 'x27',
   'x0', 'x1', 'x2', 'x3', 'x4', 'x5', 'x6', 'x7', 'x20', 'x23',
   'm100', 'm101', 'm102', 'm103', 'm104', 'm105', 'm106', 'm107', 'm1', 'm0', 'm30',
 ];
@@ -120,7 +121,7 @@ export default function PlcManagement() {
     return (
       <Box>
         <PageHeader title="PLC" subtitle="Monitor and control MQTT PLC equipment." />
-        <ErrorState message={error} onRetry={load} />
+        <ErrorState description={error} onRetry={load} />
       </Box>
     );
   }
@@ -133,14 +134,17 @@ export default function PlcManagement() {
     );
   }
 
-  const displayRows = sortEquipment(rows).filter((row) => String(row.equipment).toLowerCase() !== 'plant');
+  const displayRows = sortEquipment(rows).filter((row) => {
+    const id = String(row.equipment || '').toLowerCase();
+    return id !== 'plant' && id !== 'authority';
+  });
 
   return (
     <Box>
       <PageHeader
         eyebrow="Control"
         title="PLC plant"
-        subtitle="Semantic plant summary, equipment states, and authorized cycle timing via existing PLC V2 commands. Displayed status is last reported telemetry."
+        subtitle="Semantic plant summary, sticky Arm grant, equipment states, and authorized cycle timing via existing PLC V2 commands. Displayed status is last reported telemetry."
       />
       {error && <Alert severity="error" sx={{ mb: 2 }} onClose={() => setError('')}>{error}</Alert>}
       {info && <Alert severity="info" sx={{ mb: 2 }} onClose={() => setInfo('')}>{info}</Alert>}
@@ -163,6 +167,19 @@ export default function PlcManagement() {
         <Card sx={{ mb: 2 }}>
           <CardContent>
             <PlcPlantSummaryPanel summary={summary} />
+          </CardContent>
+        </Card>
+      )}
+
+      {plantId && (
+        <Card sx={{ mb: 2 }}>
+          <CardContent>
+            <PlcArmAuthorityPanel
+              summary={summary}
+              plantId={Number(plantId)}
+              rows={rows}
+              onApplied={() => load()}
+            />
           </CardContent>
         </Card>
       )}

@@ -89,7 +89,15 @@ public class PlcSchemaService {
                     command.setParameters(new java.util.LinkedHashMap<>());
                 }
                 if (command.getKind() == null || command.getKind().isBlank()) {
-                    command.setKind(command.getParameters().isEmpty() ? "coil" : "timing_commit");
+                    if (PlcAuthority.isAuthorityEquipment(eq.getId())
+                            || PlcAuthority.TYPE.equalsIgnoreCase(eq.getType())) {
+                        command.setKind(PlcAuthority.KIND);
+                    } else {
+                        command.setKind(command.getParameters().isEmpty() ? "coil" : "timing_commit");
+                    }
+                }
+                if (PlcAuthority.isAuthorityEquipment(eq.getId())) {
+                    command.setId(PlcAuthority.canonicalizeOperation(command.getId()));
                 }
                 for (Map.Entry<String, PlcSchema.Parameter> entry : command.getParameters().entrySet()) {
                     PlcSchema.Parameter param = entry.getValue();
@@ -233,6 +241,10 @@ public class PlcSchemaService {
             }
             PlcSchema.Equipment def = findEquipment(schema, id);
             if (def == null) {
+                // Hub always advertises virtual Arm equipment; extra mapped coils are OK.
+                if (PlcAuthority.isAuthorityEquipment(id)) {
+                    continue;
+                }
                 errors.add("Unknown equipment '" + id + "' for this device schema");
                 continue;
             }
@@ -397,7 +409,7 @@ public class PlcSchemaService {
                     yield null;
                 }
                 String text = value.asText();
-                boolean ok = field.getValues().stream().anyMatch(v -> v.equalsIgnoreCase(text));
+                boolean ok = field.getValues().stream().anyMatch(v -> enumMatches(v, text));
                 yield ok ? null : equipmentId + "." + field.getKey() + " must be one of " + field.getValues();
             }
             default -> value.isTextual() || value.isNumber() || value.isBoolean() ? null
@@ -413,5 +425,17 @@ public class PlcSchemaService {
             return equipmentId + "." + field.getKey() + " above maximum " + field.getMax();
         }
         return null;
+    }
+
+    private static boolean enumMatches(String expected, String actual) {
+        if (expected == null || actual == null) {
+            return false;
+        }
+        if (expected.equalsIgnoreCase(actual)) {
+            return true;
+        }
+        String a = expected.trim().replaceAll("[\\s_]+", "_");
+        String b = actual.trim().replaceAll("[\\s_]+", "_");
+        return a.equalsIgnoreCase(b);
     }
 }

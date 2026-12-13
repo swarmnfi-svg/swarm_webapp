@@ -46,7 +46,7 @@ public class PlcSchema {
     public static class Command {
         private String id;
         private String label;
-        /** coil | timing_commit | generic */
+        /** coil | timing_commit | authority | generic */
         private String kind;
         private Map<String, Object> payload = new LinkedHashMap<>();
         /** Numeric/string parameter definitions for V2 commands (e.g. cycle timings). */

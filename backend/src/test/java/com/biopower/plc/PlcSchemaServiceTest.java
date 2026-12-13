@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -54,6 +55,35 @@ class PlcSchemaServiceTest {
     void rejectsUnknownCommand() {
         assertThrows(BadRequestException.class,
                 () -> service.requireCommand(sampleSchema(), "pump-a", "explode"));
+    }
+
+    @Test
+    void skipsUnknownAuthorityEquipmentAndAcceptsTechHoldEnum() throws Exception {
+        PlcSchema schema = sampleSchema();
+        var extraAuthority = mapper.readTree("""
+                {"equipment":[
+                  {"id":"pump-a","status":"ON","rpm":1},
+                  {"id":"authority","status":"TECH HOLD"}
+                ]}
+                """);
+        assertTrue(service.validateTelemetry(schema, extraAuthority).isEmpty());
+
+        PlcSchema.Equipment auth = new PlcSchema.Equipment();
+        auth.setId("authority");
+        auth.setType("AUTHORITY");
+        PlcSchema.Field status = new PlcSchema.Field();
+        status.setKey("status");
+        status.setType("enum");
+        status.setValues(List.of("LOCAL", "REMOTE", "TECH HOLD"));
+        auth.setFields(List.of(status));
+        List<PlcSchema.Equipment> equipment = new ArrayList<>(schema.getEquipment());
+        equipment.add(auth);
+        schema.setEquipment(equipment);
+        schema = service.parse(mapper.valueToTree(schema));
+        var techHold = mapper.readTree("""
+                {"equipment":[{"id":"authority","status":"TECH HOLD"}]}
+                """);
+        assertTrue(service.validateTelemetry(schema, techHold).isEmpty());
     }
 
     private PlcSchema sampleSchema() {

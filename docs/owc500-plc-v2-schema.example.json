@@ -11,9 +11,22 @@
         { "key": "controlMode", "type": "enum", "required": false, "values": ["AUTO", "MANUAL", "UNKNOWN"] },
         { "key": "cpuStatus", "type": "enum", "required": false, "values": ["RUN", "STOP", "UNKNOWN"] },
         { "key": "quality", "type": "enum", "required": false, "values": ["GOOD", "STALE", "FAILED", "UNKNOWN"] },
-        { "key": "emergencyStop", "type": "enum", "required": false, "values": ["ACTIVE", "INACTIVE", "UNKNOWN"] }
+        { "key": "emergencyStop", "type": "enum", "required": false, "values": ["ACTIVE", "INACTIVE", "UNKNOWN"] },
+        { "key": "authority", "type": "enum", "required": false, "values": ["LOCAL", "REMOTE", "TECH HOLD", "TECH_HOLD"] }
       ],
       "commands": []
+    },
+    {
+      "id": "authority",
+      "name": "Arm authority",
+      "type": "AUTHORITY",
+      "fields": [
+        { "key": "status", "type": "enum", "required": false, "values": ["LOCAL", "REMOTE", "TECH HOLD", "TECH_HOLD"] }
+      ],
+      "commands": [
+        { "id": "grant", "label": "Arm REMOTE", "kind": "authority", "payload": {}, "parameters": {} },
+        { "id": "release", "label": "Release LOCAL", "kind": "authority", "payload": {}, "parameters": {} }
+      ]
     },
     {
       "id": "cycle",

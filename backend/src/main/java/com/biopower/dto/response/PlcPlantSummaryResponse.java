@@ -35,6 +35,12 @@ public class PlcPlantSummaryResponse {
     private String localControlAvailability;
     private String cloudControlAvailability;
     private String remoteAvailability;
+    /** Hub plc.authority: LOCAL / REMOTE / TECH HOLD (sticky; not a 120 s lease). */
+    private String authority;
+    private Boolean armGranted;
+    private Boolean techHold;
+    private Boolean armed;
+    private Boolean remoteControlEnabled;
 
     private JsonNode timing;
     private List<PlcEquipmentResponse> equipment;

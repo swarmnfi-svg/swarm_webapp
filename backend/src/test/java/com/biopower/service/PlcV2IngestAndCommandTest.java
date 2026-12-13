@@ -225,6 +225,165 @@ class PlcV2IngestAndCommandTest {
         assertEquals(60, body.get("parameters").get("mainOff").get("value").asInt());
     }
 
+    @Test
+    void publishesAuthorityGrantWithoutSchemaOrDiscovery() throws Exception {
+        when(plantRepository.findById(7L)).thenReturn(Optional.of(plant));
+        when(deviceRepository.findById(11L)).thenReturn(Optional.of(device));
+        when(payloadConfigRepository.findFirstByDeviceIdAndActiveTrueOrderByVersionDesc(11L))
+                .thenReturn(Optional.empty());
+        when(plcEquipmentRepository.findByDeviceIdAndEquipment(11L, "authority"))
+                .thenReturn(Optional.empty());
+        when(plcEquipmentRepository.save(any())).thenAnswer(inv -> {
+            PlcEquipment row = inv.getArgument(0);
+            if (row.getId() == null) {
+                row.setId(21L);
+            }
+            return row;
+        });
+        when(plcCommandRepository.save(any())).thenAnswer(inv -> {
+            PlcCommand cmd = inv.getArgument(0);
+            if (cmd.getId() == null) {
+                cmd.setId(99L);
+            }
+            return cmd;
+        });
+        when(mqttBrokerProperties.getPlcWriteTopicTemplate())
+                .thenReturn("swarm/v1/devices/{deviceUid}/plc/command");
+        when(mqttCommandPublisher.publish(any(), any()))
+                .thenReturn(new MqttCommandPublisher.Result(true, null));
+
+        PlcCommandRequest request = new PlcCommandRequest();
+        request.setPlantId(7L);
+        request.setDeviceId(11L);
+        request.setEquipment("authority");
+        request.setCommandId("arm");
+        request.setPayload(Map.of());
+
+        PlcCommandResponse response = commandService.sendCommand(request, admin);
+        assertEquals(PlcCommandState.PUBLISHED, response.getCommandState());
+        assertEquals("GRANT", response.getRequestedStatus());
+        ArgumentCaptor<String> payload = ArgumentCaptor.forClass(String.class);
+        verify(mqttCommandPublisher).publish(eq("swarm/v1/devices/SWARM-HUB-ABCD/plc/command"), payload.capture());
+        JsonNode body = objectMapper.readTree(payload.getValue());
+        assertEquals("2.0", body.get("schemaVersion").asText());
+        assertEquals("COMMAND", body.get("messageType").asText());
+        assertEquals("authority", body.get("equipmentId").asText());
+        assertEquals("grant", body.get("operation").get("id").asText());
+        assertEquals("authority", body.get("operation").get("kind").asText());
+        assertTrue(body.get("parameters").isObject());
+        assertEquals(0, body.get("parameters").size());
+        assertFalse(payload.getValue().contains("m100"));
+    }
+
+    @Test
+    void ingestsTechHoldAuthorityAndSurfacesOnPlantSummary() {
+        ObjectNode root = objectMapper.createObjectNode();
+        root.put("schemaVersion", "2.0");
+        root.put("messageType", "TELEMETRY");
+        root.put("deviceId", "SWARM-HUB-ABCD");
+        ObjectNode plc = root.putObject("plc");
+        plc.put("connected", true);
+        plc.put("authority", "TECH HOLD");
+        plc.put("armGranted", true);
+        plc.put("techHold", true);
+        plc.put("remoteAvailability", "ENABLED");
+        ArrayNode equipment = root.putArray("equipment");
+        ObjectNode plantItem = equipment.addObject();
+        plantItem.put("id", "PLANT");
+        plantItem.put("status", "STOPPED");
+        plantItem.put("authority", "TECH HOLD");
+        ObjectNode authItem = equipment.addObject();
+        authItem.put("id", "authority");
+        authItem.put("status", "TECH HOLD");
+        authItem.put("armGranted", true);
+
+        when(deviceRepository.findFirstByDeviceUid("SWARM-HUB-ABCD")).thenReturn(Optional.of(device));
+        when(plcEquipmentRepository.findByDeviceIdAndEquipment(eq(11L), any()))
+                .thenReturn(Optional.empty());
+        when(plcEquipmentRepository.save(any())).thenAnswer(inv -> {
+            PlcEquipment row = inv.getArgument(0);
+            if (row.getId() == null) {
+                row.setId("authority".equals(row.getEquipment()) ? 3L : 1L);
+            }
+            return row;
+        });
+        when(deviceRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+
+        ingestService.ingestPayload(device, root, "swarm/v1/devices/SWARM-HUB-ABCD/plc");
+
+        ArgumentCaptor<PlcEquipment> captor = ArgumentCaptor.forClass(PlcEquipment.class);
+        verify(plcEquipmentRepository, org.mockito.Mockito.atLeast(2)).save(captor.capture());
+        PlcEquipment authRow = captor.getAllValues().stream()
+                .filter(r -> "authority".equals(r.getEquipment()))
+                .findFirst()
+                .orElseThrow();
+        assertEquals("TECH_HOLD", authRow.getReportedStatus());
+        PlcEquipment plantRow = captor.getAllValues().stream()
+                .filter(r -> "plant".equals(r.getEquipment()))
+                .reduce((a, b) -> b)
+                .orElseThrow();
+
+        when(plantRepository.findById(7L)).thenReturn(Optional.of(plant));
+        when(deviceRepository.findById(11L)).thenReturn(Optional.of(device));
+        when(deviceRepository.findByPlantId(7L)).thenReturn(List.of(device));
+        when(plcEquipmentRepository.findByPlantIdInOrderByPlantIdAscEquipmentAsc(List.of(7L)))
+                .thenReturn(List.of(plantRow, authRow));
+        when(payloadConfigRepository.findFirstByDeviceIdAndActiveTrueOrderByVersionDesc(11L))
+                .thenReturn(Optional.empty());
+
+        var summary = commandService.plantSummary(admin, 7L);
+        assertEquals("TECH HOLD", summary.getAuthority());
+        assertEquals(Boolean.TRUE, summary.getArmGranted());
+        assertEquals(Boolean.TRUE, summary.getTechHold());
+    }
+
+    @Test
+    void recordsArmTechHoldCommandResult() {
+        PlcCommand command = PlcCommand.builder()
+                .id(44L)
+                .tenantId(tenantId)
+                .plantId(7L)
+                .deviceId(11L)
+                .equipment("authority")
+                .requestedStatus("RELEASE")
+                .commandState(PlcCommandState.PUBLISHED)
+                .messageId("plc-release-1")
+                .build();
+        PlcEquipment authRow = PlcEquipment.builder()
+                .id(3L)
+                .tenantId(tenantId)
+                .plantId(7L)
+                .deviceId(11L)
+                .equipment("authority")
+                .pendingStatus("RELEASE")
+                .pendingCommandId(44L)
+                .build();
+        when(plcCommandRepository.findByMessageId("plc-release-1")).thenReturn(Optional.of(command));
+        when(plcEquipmentRepository.findByDeviceIdAndEquipment(11L, "authority"))
+                .thenReturn(Optional.of(authRow));
+        when(plcEquipmentRepository.findByDeviceIdAndEquipment(11L, "plant"))
+                .thenReturn(Optional.empty());
+        when(plcCommandRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+        when(plcEquipmentRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+        when(deviceRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+
+        ObjectNode root = objectMapper.createObjectNode();
+        root.put("schemaVersion", "2.0");
+        root.put("messageType", "COMMAND_RESULT");
+        root.put("inReplyTo", "plc-release-1");
+        root.put("equipmentId", "authority");
+        root.put("result", "REJECTED");
+        ObjectNode error = root.putObject("error");
+        error.put("code", "ARM_TECH_HOLD");
+        error.put("message", "Release blocked while enclosure tech switch holds REMOTE");
+
+        ingestService.acknowledgeCommandResult(device, root, "swarm/v1/devices/SWARM-HUB-ABCD/response");
+        assertEquals(PlcCommandState.REJECTED, command.getCommandState());
+        assertTrue(command.getPublishError().contains("ARM_TECH_HOLD"));
+        assertEquals("ARM_TECH_HOLD: Release blocked while enclosure tech switch holds REMOTE",
+                authRow.getLastCommandError());
+    }
+
     private void putParam(ObjectNode parent, String key, int min, int max) {
         ObjectNode p = parent.putObject(key);
         p.put("dataType", "number");

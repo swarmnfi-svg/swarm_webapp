@@ -17,6 +17,7 @@ import com.biopower.model.enums.DeviceKind;
 import com.biopower.model.enums.PlcCommandState;
 import com.biopower.mqtt.MqttBrokerProperties;
 import com.biopower.mqtt.MqttCommandPublisher;
+import com.biopower.plc.PlcAuthority;
 import com.biopower.plc.PlcSchema;
 import com.biopower.plc.PlcSchemaService;
 import com.biopower.repository.DevicePayloadConfigRepository;
@@ -88,24 +89,32 @@ public class PlcCommandService {
                 DevicePayloadConfig config = payloadConfigRepository
                         .findFirstByDeviceIdAndActiveTrueOrderByVersionDesc(device.getId())
                         .orElse(null);
-                if (config == null) {
-                    continue;
-                }
-                PlcSchema schema = plcSchemaService.parse(config.getSchemaJson());
-                if (schema.getEquipment() == null) {
-                    continue;
-                }
-                for (PlcSchema.Equipment eq : schema.getEquipment()) {
-                    String key = device.getId() + ":" + eq.getId();
-                    if (!byKey.containsKey(key)) {
-                        byKey.put(key, toEquipmentResponse(PlcEquipment.builder()
-                                .tenantId(device.getTenantId())
-                                .plantId(device.getPlantId())
-                                .deviceId(device.getId())
-                                .equipment(eq.getId())
-                                .configVersion(config.getVersion())
-                                .build()));
+                if (config != null) {
+                    PlcSchema schema = plcSchemaService.parse(config.getSchemaJson());
+                    if (schema.getEquipment() != null) {
+                        for (PlcSchema.Equipment eq : schema.getEquipment()) {
+                            String key = device.getId() + ":" + eq.getId();
+                            if (!byKey.containsKey(key)) {
+                                byKey.put(key, toEquipmentResponse(PlcEquipment.builder()
+                                        .tenantId(device.getTenantId())
+                                        .plantId(device.getPlantId())
+                                        .deviceId(device.getId())
+                                        .equipment(eq.getId())
+                                        .configVersion(config.getVersion())
+                                        .build()));
+                            }
+                        }
                     }
+                }
+                String authKey = device.getId() + ":" + PlcAuthority.EQUIPMENT_ID;
+                if (!byKey.containsKey(authKey)) {
+                    byKey.put(authKey, toEquipmentResponse(PlcEquipment.builder()
+                            .tenantId(device.getTenantId())
+                            .plantId(device.getPlantId())
+                            .deviceId(device.getId())
+                            .equipment(PlcAuthority.EQUIPMENT_ID)
+                            .configVersion(config == null ? null : config.getVersion())
+                            .build()));
                 }
             }
         }
@@ -147,6 +156,21 @@ public class PlcCommandService {
         String quality = firstText(plc, "quality", text(params, "quality"));
         String eStop = firstText(plc, "emergencyStop", text(params, "emergencyStop"));
         String remote = firstText(plc, "remoteAvailability", text(params, "remoteAvailability"));
+        PlcEquipmentResponse authorityRow = equipment.stream()
+                .filter(row -> PlcAuthority.isAuthorityEquipment(row.getEquipment()))
+                .findFirst()
+                .orElse(null);
+        String authority = PlcAuthority.displayState(firstText(plc, "authority"));
+        if (authority == null) {
+            authority = PlcAuthority.displayState(text(params, "authority"));
+        }
+        if (authority == null && authorityRow != null) {
+            authority = PlcAuthority.displayState(authorityRow.getReportedStatus());
+        }
+        Boolean armGranted = firstBoolean(plc, "armGranted");
+        Boolean techHold = firstBoolean(plc, "techHold");
+        Boolean armed = firstBoolean(plc, "armed");
+        Boolean remoteControlEnabled = firstBoolean(plc, "remoteControlEnabled");
         boolean connected = plc != null && plc.has("connected")
                 ? plc.get("connected").asBoolean(false)
                 : (plantRow != null && plantRow.getReportedAt() != null);
@@ -222,6 +246,11 @@ public class PlcCommandService {
                 .localControlAvailability("AVAILABLE")
                 .cloudControlAvailability(remote == null ? "UNKNOWN" : remote.toUpperCase(Locale.ROOT))
                 .remoteAvailability(remote == null ? "UNKNOWN" : remote.toUpperCase(Locale.ROOT))
+                .authority(authority == null ? "UNKNOWN" : authority)
+                .armGranted(armGranted)
+                .techHold(techHold)
+                .armed(armed)
+                .remoteControlEnabled(remoteControlEnabled)
                 .timing(timing)
                 .equipment(equipment)
                 .cycleOperations(cycleOps)
@@ -284,7 +313,22 @@ public class PlcCommandService {
         String commandId = request.getCommandId();
         PlcSchema.Command defined = null;
         Map<String, Object> commandParams = extractCommandParameters(request.getPayload());
-        if (schema != null && schema.getEquipment() != null && !schema.getEquipment().isEmpty()) {
+        boolean authorityOp = PlcAuthority.isAuthorityEquipment(equipment);
+        if (authorityOp) {
+            if (commandId == null || commandId.isBlank()) {
+                commandId = request.getStatus();
+            }
+            commandId = PlcAuthority.canonicalizeOperation(commandId);
+            if (!PlcAuthority.isGrantOrRelease(commandId)) {
+                throw new BadRequestException("Authority operation must be grant or release (aliases arm / disarm)");
+            }
+            if (schema != null && plcSchemaService.findEquipment(schema, equipment) != null) {
+                defined = plcSchemaService.requireCommand(schema, equipment, commandId);
+            } else {
+                defined = PlcAuthority.syntheticCommand(commandId);
+            }
+            status = PlcPayloadFields.normalizeStatus(commandId);
+        } else if (schema != null && schema.getEquipment() != null && !schema.getEquipment().isEmpty()) {
             if (commandId == null || commandId.isBlank()) {
                 commandId = request.getStatus();
             }
@@ -315,7 +359,9 @@ public class PlcCommandService {
 
         PlcEquipment row = plcEquipmentRepository.findByDeviceIdAndEquipment(device.getId(), equipment)
                 .orElseGet(() -> {
-                    if (schema == null || plcSchemaService.findEquipment(schema, equipment) == null) {
+                    boolean known = authorityOp
+                            || (schema != null && plcSchemaService.findEquipment(schema, equipment) != null);
+                    if (!known) {
                         throw new BadRequestException(
                                 "Unknown equipment '" + equipment + "'. Configure it in the PLC schema or wait for a report.");
                     }
@@ -333,7 +379,7 @@ public class PlcCommandService {
                 device.getTenantId(),
                 device.getPlantId(),
                 device.getDeviceUid());
-        boolean useV2 = shouldUseProtocolV2(schema, defined, commandParams, request.getPayload());
+        boolean useV2 = shouldUseProtocolV2(schema, defined, commandParams, request.getPayload(), equipment);
         String payload = useV2
                 ? buildV2Payload(device, equipment, status, messageId, commandId, defined, commandParams, request.getPayload(), config)
                 : buildPayload(device, equipment, status, messageId, commandId, request.getPayload(), schema, config);
@@ -396,7 +442,12 @@ public class PlcCommandService {
     }
 
     private boolean shouldUseProtocolV2(PlcSchema schema, PlcSchema.Command defined,
-                                        Map<String, Object> commandParams, Map<String, Object> extra) {
+                                        Map<String, Object> commandParams, Map<String, Object> extra,
+                                        String equipment) {
+        if (PlcAuthority.isAuthorityEquipment(equipment)
+                || (defined != null && PlcAuthority.KIND.equalsIgnoreCase(defined.getKind()))) {
+            return true;
+        }
         if (plcSchemaService.isProtocolV2(schema)) {
             return true;
         }
@@ -458,14 +509,21 @@ public class PlcCommandService {
         root.put("equipment", equipment);
         root.put("status", status);
         if (commandId != null && !commandId.isBlank()) {
-            root.put("commandId", commandId);
+            String operationId = PlcAuthority.isAuthorityEquipment(equipment)
+                    ? PlcAuthority.canonicalizeOperation(commandId)
+                    : commandId;
+            root.put("commandId", operationId);
             ObjectNode operation = root.putObject("operation");
-            operation.put("id", commandId);
+            operation.put("id", operationId);
             if (defined != null && defined.getLabel() != null) {
                 operation.put("label", defined.getLabel());
             }
-            if (defined != null && defined.getKind() != null) {
-                operation.put("kind", defined.getKind());
+            String kind = defined != null ? defined.getKind() : null;
+            if (kind == null && PlcAuthority.isAuthorityEquipment(equipment)) {
+                kind = PlcAuthority.KIND;
+            }
+            if (kind != null) {
+                operation.put("kind", kind);
             }
         }
         ObjectNode parametersNode = root.putObject("parameters");
@@ -609,6 +667,9 @@ public class PlcCommandService {
                 commands.add(map);
             }
         }
+        if (PlcAuthority.isAuthorityEquipment(row.getEquipment()) && !hasGrantAndRelease(commands)) {
+            commands = PlcAuthority.builtinCommands();
+        }
         String quality = text(row.getParameters(), "quality");
         String controlMode = text(row.getParameters(), "controlMode");
         String name = def == null ? null : def.getName();
@@ -618,6 +679,14 @@ public class PlcCommandService {
         }
         if (type == null) {
             type = text(row.getParameters(), "type");
+        }
+        if (PlcAuthority.isAuthorityEquipment(row.getEquipment())) {
+            if (name == null) {
+                name = "Arm authority";
+            }
+            if (type == null) {
+                type = PlcAuthority.TYPE;
+            }
         }
         return PlcEquipmentResponse.builder()
                 .id(row.getId())
@@ -703,5 +772,44 @@ public class PlcCommandService {
             }
         }
         return null;
+    }
+
+    private static Boolean firstBoolean(JsonNode root, String field) {
+        if (root == null || field == null || !root.has(field) || root.get(field).isNull()) {
+            return null;
+        }
+        JsonNode value = root.get(field);
+        if (value.isBoolean()) {
+            return value.asBoolean();
+        }
+        String text = value.asText();
+        if (text == null || text.isBlank()) {
+            return null;
+        }
+        if ("true".equalsIgnoreCase(text) || "1".equals(text) || "yes".equalsIgnoreCase(text)) {
+            return true;
+        }
+        if ("false".equalsIgnoreCase(text) || "0".equals(text) || "no".equalsIgnoreCase(text)) {
+            return false;
+        }
+        return null;
+    }
+
+    private static boolean hasGrantAndRelease(List<Map<String, Object>> commands) {
+        if (commands == null || commands.isEmpty()) {
+            return false;
+        }
+        boolean grant = false;
+        boolean release = false;
+        for (Map<String, Object> command : commands) {
+            String id = PlcAuthority.canonicalizeOperation(String.valueOf(command.get("id")));
+            if (PlcAuthority.GRANT.equals(id)) {
+                grant = true;
+            }
+            if (PlcAuthority.RELEASE.equals(id)) {
+                release = true;
+            }
+        }
+        return grant && release;
     }
 }

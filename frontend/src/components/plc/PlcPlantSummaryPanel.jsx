@@ -44,6 +44,7 @@ export default function PlcPlantSummaryPanel({ summary }) {
         {cell('E-stop', summary.eStopStatus, true)}
         {cell('Data quality', summary.dataQuality, true)}
         {cell('Last update', summary.lastUpdate ? String(summary.lastUpdate).replace('T', ' ') : '—')}
+        {cell('Arm authority', summary.authority || 'UNKNOWN', true)}
         {cell('Local control', summary.localControlAvailability, true)}
         {cell('Cloud control', summary.cloudControlAvailability || summary.remoteAvailability, true)}
       </Grid>

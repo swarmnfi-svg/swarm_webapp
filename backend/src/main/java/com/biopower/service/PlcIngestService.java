@@ -12,6 +12,7 @@ import com.biopower.model.enums.DeviceKind;
 import com.biopower.model.enums.DeviceLifecycle;
 import com.biopower.model.enums.IngestTransport;
 import com.biopower.model.enums.PlcCommandState;
+import com.biopower.plc.PlcAuthority;
 import com.biopower.plc.PlcSchema;
 import com.biopower.plc.PlcSchemaService;
 import com.biopower.repository.DevicePayloadConfigRepository;
@@ -216,6 +217,9 @@ public class PlcIngestService {
         if (PLANT_EQUIPMENT_ID.equalsIgnoreCase(command.getEquipment()) || root.has("timing")) {
             mergeTimingResultOntoPlant(device, root, topic);
         }
+        if (PlcAuthority.isAuthorityEquipment(command.getEquipment()) || root.has("authority")) {
+            mergeAuthorityResult(device, root, topic, state);
+        }
         device.setLastSeenAt(Instant.now());
         deviceRepository.save(device);
         log.info("PLC COMMAND_RESULT device={} messageId={} result={}",
@@ -243,6 +247,62 @@ public class PlcIngestService {
         plant.setReportedAt(LocalDateTime.now());
         plant.setLastTopic(topic);
         plcEquipmentRepository.save(plant);
+    }
+
+    private void mergeAuthorityResult(Device device, JsonNode root, String topic, PlcCommandState state) {
+        String authority = text(root, "authority");
+        PlcEquipment row = plcEquipmentRepository
+                .findByDeviceIdAndEquipment(device.getId(), PlcAuthority.EQUIPMENT_ID)
+                .orElseGet(() -> PlcEquipment.builder()
+                        .tenantId(device.getTenantId())
+                        .plantId(device.getPlantId())
+                        .deviceId(device.getId())
+                        .equipment(PlcAuthority.EQUIPMENT_ID)
+                        .build());
+        ObjectNode params = row.getParameters() != null && row.getParameters().isObject()
+                ? (ObjectNode) row.getParameters().deepCopy()
+                : objectMapper.createObjectNode();
+        params.set("lastCommandResult", root);
+        if (authority != null) {
+            params.put("authority", authority);
+            row.setReportedStatus(PlcPayloadFields.normalizeStatus(authority));
+        }
+        if (root.has("armGranted") && !root.get("armGranted").isNull()) {
+            params.put("armGranted", root.get("armGranted").asBoolean());
+        }
+        if (root.has("techHold") && !root.get("techHold").isNull()) {
+            params.put("techHold", root.get("techHold").asBoolean());
+        }
+        row.setParameters(params);
+        row.setReportedAt(LocalDateTime.now());
+        row.setLastTopic(topic);
+        if (state == PlcCommandState.ACKNOWLEDGED && authority != null) {
+            row.setPendingStatus(null);
+            row.setPendingCommandId(null);
+            row.setPendingSince(null);
+            row.setLastCommandError(null);
+        }
+        plcEquipmentRepository.save(row);
+
+        PlcEquipment plant = plcEquipmentRepository
+                .findByDeviceIdAndEquipment(device.getId(), PLANT_EQUIPMENT_ID)
+                .orElse(null);
+        if (plant != null && authority != null) {
+            ObjectNode plantParams = plant.getParameters() != null && plant.getParameters().isObject()
+                    ? (ObjectNode) plant.getParameters().deepCopy()
+                    : objectMapper.createObjectNode();
+            ObjectNode plc = plantParams.has("plc") && plantParams.get("plc").isObject()
+                    ? (ObjectNode) plantParams.get("plc")
+                    : plantParams.putObject("plc");
+            plc.put("authority", authority);
+            if (root.has("armGranted") && !root.get("armGranted").isNull()) {
+                plc.put("armGranted", root.get("armGranted").asBoolean());
+            }
+            plantParams.set("plc", plc);
+            plant.setParameters(plantParams);
+            plant.setReportedAt(LocalDateTime.now());
+            plcEquipmentRepository.save(plant);
+        }
     }
 
     private JsonNode enrichPlantParameters(JsonNode base, JsonNode root) {

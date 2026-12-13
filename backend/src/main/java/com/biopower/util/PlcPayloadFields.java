@@ -33,7 +33,8 @@ public final class PlcPayloadFields {
         if (status == null || status.isBlank()) {
             throw new BadRequestException("status is required");
         }
-        String value = status.trim();
+        // Hub authority uses "TECH HOLD"; persist as TECH_HOLD.
+        String value = status.trim().replaceAll("\\s+", "_");
         if (!STATUS.matcher(value).matches()) {
             throw new BadRequestException("Invalid status value");
         }
