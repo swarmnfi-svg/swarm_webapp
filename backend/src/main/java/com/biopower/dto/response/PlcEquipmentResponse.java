@@ -23,6 +23,11 @@ public class PlcEquipmentResponse {
     private String deviceKind;
     private String capability;
     private String equipment;
+    private String name;
+    private String type;
+    private String role;
+    private String quality;
+    private String controlMode;
     private JsonNode parameters;
     private List<Map<String, Object>> commands;
     private Integer configVersion;

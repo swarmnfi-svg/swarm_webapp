@@ -60,6 +60,18 @@ public class MqttTelemetryHandler {
     public static final Pattern SWARM_V1_PLC = Pattern.compile(
             "^swarm/v1/([^/]+)/(\\d+)/([^/]+)/plc$");
 
+    /** Hub RC3+ device-centric path: swarm/v1/devices/{deviceUid}/plc */
+    public static final Pattern SWARM_V1_DEVICES_PLC = Pattern.compile(
+            "^swarm/v1/devices/([^/]+)/plc$");
+
+    /** Hub command results: swarm/v1/devices/{deviceUid}/response */
+    public static final Pattern SWARM_V1_DEVICES_RESPONSE = Pattern.compile(
+            "^swarm/v1/devices/([^/]+)/response$");
+
+    /** Plant-scoped response path used by some Contabo deployments. */
+    public static final Pattern SWARM_V1_RESPONSE = Pattern.compile(
+            "^swarm/v1/([^/]+)/(\\d+)/([^/]+)/response$");
+
     private final TelemetryIngestService telemetryIngestService;
     private final DeviceRepository deviceRepository;
     private final ObjectMapper objectMapper;
@@ -84,11 +96,21 @@ public class MqttTelemetryHandler {
             authenticateMqttDevice(topicCtx, root, mqttUsername, mqttPassword);
             assertIdentityAgreement(topicCtx, root);
 
-            boolean plcTopic = topic != null && SWARM_V1_PLC.matcher(topic).matches();
-            boolean hasPlcFields = PlcPayloadFields.present(text(root, "equipment"), text(root, "status"));
+            String messageType = text(root, "messageType");
+            boolean plcTopic = topic != null && (
+                    SWARM_V1_PLC.matcher(topic).matches()
+                            || SWARM_V1_DEVICES_PLC.matcher(topic).matches()
+                            || SWARM_V1_DEVICES_RESPONSE.matcher(topic).matches()
+                            || SWARM_V1_RESPONSE.matcher(topic).matches());
+            boolean hasPlcFields = PlcPayloadFields.present(text(root, "equipment"), text(root, "status"))
+                    || PlcPayloadFields.present(text(root, "equipmentId"), text(root, "status"));
             boolean hasPlcArray = root.has("equipment") && (root.get("equipment").isArray()
                     || (root.get("equipment").isObject() && !root.get("equipment").has("status")));
-            boolean hasPlc = hasPlcFields || hasPlcArray || plcTopic;
+            boolean hasV2Plc = messageType != null && (
+                    "TELEMETRY".equalsIgnoreCase(messageType)
+                            || "DISCOVERY".equalsIgnoreCase(messageType)
+                            || "COMMAND_RESULT".equalsIgnoreCase(messageType));
+            boolean hasPlc = hasPlcFields || hasPlcArray || plcTopic || hasV2Plc || root.has("plc");
             boolean hasReadingsArray = root.has("readings") && root.get("readings").isArray();
             boolean hasReadings = hasReadingsArray && !root.get("readings").isEmpty();
             Device device = authenticatedDevice();
@@ -188,7 +210,8 @@ public class MqttTelemetryHandler {
         if (topicCtx == null) {
             return;
         }
-        if (!topicCtx.plantId().equals(plantId)) {
+        // Device-centric topics (swarm/v1/devices/{uid}/…) omit plant; plant comes from registry.
+        if (topicCtx.plantId() != null && plantId != null && !topicCtx.plantId().equals(plantId)) {
             throw new UnauthorizedException("MQTT topic plant does not match registered device plant");
         }
         if (!topicCtx.deviceUid().equalsIgnoreCase(deviceUid)) {
@@ -368,6 +391,18 @@ public class MqttTelemetryHandler {
         Matcher plc = SWARM_V1_PLC.matcher(topic);
         if (plc.matches()) {
             return new TopicContext(plc.group(1), Long.parseLong(plc.group(2)), plc.group(3));
+        }
+        Matcher response = SWARM_V1_RESPONSE.matcher(topic);
+        if (response.matches()) {
+            return new TopicContext(response.group(1), Long.parseLong(response.group(2)), response.group(3));
+        }
+        Matcher devicesPlc = SWARM_V1_DEVICES_PLC.matcher(topic);
+        if (devicesPlc.matches()) {
+            return new TopicContext("_", null, devicesPlc.group(1));
+        }
+        Matcher devicesResponse = SWARM_V1_DEVICES_RESPONSE.matcher(topic);
+        if (devicesResponse.matches()) {
+            return new TopicContext("_", null, devicesResponse.group(1));
         }
         return null;
     }

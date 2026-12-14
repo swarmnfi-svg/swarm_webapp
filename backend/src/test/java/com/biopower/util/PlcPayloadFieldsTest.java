@@ -12,6 +12,7 @@ class PlcPayloadFieldsTest {
     void normalizesEquipmentAndStatus() {
         assertEquals("motor", PlcPayloadFields.normalizeEquipment("Motor"));
         assertEquals("OFF", PlcPayloadFields.normalizeStatus("off"));
+        assertEquals("TECH_HOLD", PlcPayloadFields.normalizeStatus("TECH HOLD"));
         assertTrue(PlcPayloadFields.present("motor", "ON"));
         assertFalse(PlcPayloadFields.present("motor", " "));
     }

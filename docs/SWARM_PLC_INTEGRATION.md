@@ -145,6 +145,37 @@ See `docs/SWARM_DATABASE_REFERENCE.md` (`plc_equipment`, `plc_commands`, `plants
 
 ---
 
+## PLC V2 semantic plant UI (OWC500)
+
+GitHub SWARM now understands hub **schemaVersion 2.0** messages (`DISCOVERY` / `TELEMETRY` / `COMMAND` / `COMMAND_RESULT`) in addition to legacy `equipment`+`status`.
+
+- Plant summary: `GET /api/plc/plants/{plantId}/summary` (PLC UP/DOWN, CPU, AUTO/MANUAL, faults, MPCB, E-stop, quality, **Arm authority LOCAL / REMOTE / TECH HOLD**, remote availability, timing.live).
+- Arm toggle (Monitor → PLC): `POST /api/plc/commands` with `equipment=authority` and `commandId=grant|release` (aliases `arm` / `disarm`). Publishes hub RC3.4 V2 COMMAND — **not** an m100 pulse and **not** a 120 s lease. Virtual `authority` equipment is listed even before DISCOVERY. MQTT release during TECH HOLD is rejected `ARM_TECH_HOLD`; coil writes while LOCAL are rejected `ARM_NOT_GRANTED` by the hub.
+- **Reliability:** pending grant/release is ACK’d when TELEMETRY authority already matches (LOCAL after release, REMOTE/TECH HOLD after grant), even if COMMAND_RESULT is late/missing. UI waits for COMMAND_RESULT or matching telemetry and does **not** show Timed out when `actualState` already matches. Hub `BUSY` is surfaced with retry. Stale pending without match can become `TIMED_OUT` after ~20 s.
+- **Allowlist:** equipment table never invents On/Off for physical Y / OUTPUT_MONITOR points. Writable ops are m100–m107 (`pulse`/`set`/`reset`, lowercase on the wire), authority grant/release, and timing_commit.
+- **Cycle timing:** plant summary always exposes a timing_commit op with mainOn/mainOff/blowOn/blowOff parameters (schema, DISCOVERY, or OWC500 defaults for hub `d500_main_on`/`set_cycle`). Commit rejects empty parameters.
+
+Expected MQTT payload (topic `swarm/v1/devices/{deviceUid}/plc/command` on RC3 hubs — set `MQTT_PLC_WRITE_TOPIC_TEMPLATE` accordingly):
+
+```json
+{
+  "schemaVersion": "2.0",
+  "messageType": "COMMAND",
+  "deviceId": "SWARM-PLC-C1F2F57C305947D08A0BA12CD006AF93",
+  "messageId": "plc-<uuid>",
+  "timestamp": "2026-12-13T18:00:00Z",
+  "equipmentId": "authority",
+  "operation": { "id": "grant" },
+  "parameters": {}
+}
+```
+
+Release uses `"operation": { "id": "release" }`. Do not remanufacture that live UID. Contabo deploy is **out of scope** for this change.
+- Numeric cycle apply: `POST /api/plc/commands` with schema `timing_commit` parameters (`mainOn`/`mainOff`/`blowOn`/`blowOff` raw values). Builds V2 `COMMAND` JSON; hub performs D100–D103 staging + M111 commit.
+- Audit: `GET /api/plc/commands?plantId=` lists `plc_commands` (submit/publish/ACK/REJECT). Reconnect never auto-writes retained D500–D503.
+- Example schema: `docs/owc500-plc-v2-schema.example.json`.
+- Subscribe also covers `swarm/v1/devices/+/plc` and `…/response`. Align `MQTT_PLC_WRITE_TOPIC_TEMPLATE` with the hub (`swarm/v1/devices/{deviceUid}/plc/command` for RC3).
+
 ## API endpoints
 
 | Method | Path | Role |
@@ -152,6 +183,8 @@ See `docs/SWARM_DATABASE_REFERENCE.md` (`plc_equipment`, `plc_commands`, `plants
 | GET | `/api/main-control` | SUPER_ADMIN |
 | PATCH | `/api/main-control/plants/{plantId}/plc` | SUPER_ADMIN |
 | GET | `/api/plc/equipment?plantId=` | SUPER_ADMIN |
+| GET | `/api/plc/plants/{plantId}/summary` | SUPER_ADMIN |
+| GET | `/api/plc/commands?plantId=` | SUPER_ADMIN |
 | POST | `/api/plc/commands` | SUPER_ADMIN |
 
 Example command response (`ApiResponse`):

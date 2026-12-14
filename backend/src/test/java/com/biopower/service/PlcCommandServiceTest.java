@@ -101,7 +101,9 @@ class PlcCommandServiceTest {
     void publishFailureDoesNotChangeReportedStatus() {
         when(plantRepository.findById(7L)).thenReturn(Optional.of(plant));
         when(deviceRepository.findById(11L)).thenReturn(Optional.of(device));
-        when(plcEquipmentRepository.findByDeviceIdAndEquipment(11L, "motor")).thenReturn(Optional.of(equipment));
+        equipment.setEquipment("m100");
+        equipment.setReportedStatus("OFF");
+        when(plcEquipmentRepository.findByDeviceIdAndEquipment(11L, "m100")).thenReturn(Optional.of(equipment));
         when(plcCommandRepository.save(any())).thenAnswer(inv -> {
             PlcCommand cmd = inv.getArgument(0);
             if (cmd.getId() == null) {
@@ -117,19 +119,19 @@ class PlcCommandServiceTest {
         PlcCommandRequest request = new PlcCommandRequest();
         request.setPlantId(7L);
         request.setDeviceId(11L);
-        request.setEquipment("motor");
-        request.setStatus("OFF");
+        request.setEquipment("m100");
+        request.setCommandId("pulse");
+        request.setStatus("PULSE");
 
         PlcCommandResponse response = service.sendCommand(request, admin);
-        assertEquals("ON", response.getReportedStatus());
-        assertEquals("OFF", response.getRequestedStatus());
+        assertEquals("OFF", response.getReportedStatus());
+        assertEquals("PULSE", response.getRequestedStatus());
         assertEquals(PlcCommandState.PUBLISH_FAILED, response.getCommandState());
         assertFalse(response.isPublished());
         assertTrue(response.getWriteTopic().contains("/plc/command"));
         ArgumentCaptor<String> payload = ArgumentCaptor.forClass(String.class);
         verify(mqttCommandPublisher).publish(eq(response.getWriteTopic()), payload.capture());
-        assertTrue(payload.getValue().contains("\"equipment\":\"motor\""));
-        assertTrue(payload.getValue().contains("\"status\":\"OFF\""));
+        assertTrue(payload.getValue().contains("\"equipment\":\"m100\""));
         assertFalse(payload.getValue().contains("gpio"));
     }
 
@@ -150,12 +152,14 @@ class PlcCommandServiceTest {
     void unknownEquipmentIsRejected() {
         when(plantRepository.findById(7L)).thenReturn(Optional.of(plant));
         when(deviceRepository.findById(11L)).thenReturn(Optional.of(device));
-        when(plcEquipmentRepository.findByDeviceIdAndEquipment(11L, "motor")).thenReturn(Optional.empty());
+        when(plcEquipmentRepository.findByDeviceIdAndEquipment(11L, "not_a_point")).thenReturn(Optional.empty());
         PlcCommandRequest request = new PlcCommandRequest();
         request.setPlantId(7L);
         request.setDeviceId(11L);
-        request.setEquipment("motor");
-        request.setStatus("OFF");
+        request.setEquipment("not_a_point");
+        request.setCommandId("pulse");
+        request.setStatus("PULSE");
         assertThrows(BadRequestException.class, () -> service.sendCommand(request, admin));
+        verify(mqttCommandPublisher, never()).publish(any(), any());
     }
 }

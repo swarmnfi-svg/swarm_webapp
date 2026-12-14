@@ -63,6 +63,11 @@ mqtt:
   swarm-topic: ${MQTT_SWARM_TOPIC:swarm/v1/+/+/+/telemetry}
   # PLACEHOLDER — NOT A LIVE BROKER ADDRESS. Same MQTT client as IoT; replace when hosted.
   plc-read-topic: ${MQTT_PLC_READ_TOPIC:swarm/v1/+/+/+/plc}
+  # RC3 hub publishes on swarm/v1/devices/{uid}/plc and /response (see hub buildTopics).
+  plc-devices-read-topic: ${MQTT_PLC_DEVICES_READ_TOPIC:swarm/v1/devices/+/plc}
+  plc-response-topic: ${MQTT_PLC_RESPONSE_TOPIC:swarm/v1/devices/+/response}
+  # Contabo may still use plant-scoped command topics; override to match hub ACL.
+  # Hub RC3 expects: swarm/v1/devices/{deviceUid}/plc/command
   plc-write-topic-template: ${MQTT_PLC_WRITE_TOPIC_TEMPLATE:swarm/v1/{tenantId}/{plantId}/{deviceUid}/plc/command}
   username: ${MQTT_USER:}
   password: ${MQTT_PASSWORD:}

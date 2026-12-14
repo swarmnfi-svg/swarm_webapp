@@ -12,5 +12,7 @@ public interface PlcCommandRepository extends JpaRepository<PlcCommand, Long> {
 
     List<PlcCommand> findTop20ByDeviceIdAndEquipmentOrderByCreatedAtDesc(Long deviceId, String equipment);
 
+    List<PlcCommand> findByDeviceIdOrderByCreatedAtDesc(Long deviceId);
+
     Optional<PlcCommand> findByMessageId(String messageId);
 }

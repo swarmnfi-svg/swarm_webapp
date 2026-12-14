@@ -28,6 +28,14 @@ public class MqttBrokerProperties {
     @Value("${mqtt.plc-read-topic:swarm/v1/+/+/+/plc}")
     private String plcReadTopic;
 
+    /** Optional RC3 hub path: swarm/v1/devices/+/plc */
+    @Value("${mqtt.plc-devices-read-topic:swarm/v1/devices/+/plc}")
+    private String plcDevicesReadTopic;
+
+    /** Optional command-result subscribe (devices or plant-scoped). */
+    @Value("${mqtt.plc-response-topic:swarm/v1/devices/+/response}")
+    private String plcResponseTopic;
+
     /** PLACEHOLDER write template. Tokens: {tenantId} {plantId} {deviceUid}. */
     @Value("${mqtt.plc-write-topic-template:swarm/v1/{tenantId}/{plantId}/{deviceUid}/plc/command}")
     private String plcWriteTopicTemplate;
