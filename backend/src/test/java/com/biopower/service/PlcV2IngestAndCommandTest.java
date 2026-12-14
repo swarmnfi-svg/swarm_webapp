@@ -43,6 +43,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -335,6 +336,144 @@ class PlcV2IngestAndCommandTest {
         assertEquals("TECH HOLD", summary.getAuthority());
         assertEquals(Boolean.TRUE, summary.getArmGranted());
         assertEquals(Boolean.TRUE, summary.getTechHold());
+    }
+
+    @Test
+    void authorityTelemetryAcksPendingReleaseWithoutMatchingStatusString() {
+        PlcEquipment authRow = PlcEquipment.builder()
+                .id(3L)
+                .tenantId(tenantId)
+                .plantId(7L)
+                .deviceId(11L)
+                .equipment("authority")
+                .reportedStatus("REMOTE")
+                .pendingStatus("RELEASE")
+                .pendingCommandId(55L)
+                .build();
+        PlcCommand pending = PlcCommand.builder()
+                .id(55L)
+                .tenantId(tenantId)
+                .plantId(7L)
+                .deviceId(11L)
+                .equipment("authority")
+                .requestedStatus("RELEASE")
+                .commandState(PlcCommandState.PUBLISHED)
+                .messageId("plc-release-pending")
+                .build();
+        when(deviceRepository.findFirstByDeviceUid("SWARM-HUB-ABCD")).thenReturn(Optional.of(device));
+        when(plcEquipmentRepository.findByDeviceIdAndEquipment(11L, "authority"))
+                .thenReturn(Optional.of(authRow));
+        when(plcCommandRepository.findById(55L)).thenReturn(Optional.of(pending));
+        when(plcCommandRepository.findTop20ByDeviceIdAndEquipmentOrderByCreatedAtDesc(11L, "authority"))
+                .thenReturn(List.of(pending));
+        when(plcEquipmentRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+        when(plcCommandRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+        when(deviceRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+
+        ObjectNode root = objectMapper.createObjectNode();
+        root.put("schemaVersion", "2.0");
+        root.put("messageType", "TELEMETRY");
+        root.put("deviceId", "SWARM-HUB-ABCD");
+        ArrayNode equipment = root.putArray("equipment");
+        ObjectNode authItem = equipment.addObject();
+        authItem.put("id", "authority");
+        authItem.put("status", "LOCAL");
+        authItem.put("actualState", "LOCAL");
+
+        ingestService.ingestPayload(device, root, "swarm/v1/devices/SWARM-HUB-ABCD/plc");
+
+        assertNull(authRow.getPendingStatus());
+        assertEquals(PlcCommandState.ACKNOWLEDGED, pending.getCommandState());
+        assertEquals("LOCAL", authRow.getReportedStatus());
+    }
+
+    @Test
+    void timingCommitUsesDefaultParametersWhenDiscoveryOmitsThem() throws Exception {
+        when(plantRepository.findById(7L)).thenReturn(Optional.of(plant));
+        when(deviceRepository.findById(11L)).thenReturn(Optional.of(device));
+        when(payloadConfigRepository.findFirstByDeviceIdAndActiveTrueOrderByVersionDesc(11L))
+                .thenReturn(Optional.empty());
+        when(plcEquipmentRepository.findByDeviceIdAndEquipment(11L, "d500_main_on"))
+                .thenReturn(Optional.empty());
+        when(plcEquipmentRepository.save(any())).thenAnswer(inv -> {
+            PlcEquipment row = inv.getArgument(0);
+            if (row.getId() == null) {
+                row.setId(77L);
+            }
+            return row;
+        });
+        when(plcCommandRepository.save(any())).thenAnswer(inv -> {
+            PlcCommand cmd = inv.getArgument(0);
+            if (cmd.getId() == null) {
+                cmd.setId(78L);
+            }
+            return cmd;
+        });
+        when(mqttBrokerProperties.getPlcWriteTopicTemplate())
+                .thenReturn("swarm/v1/devices/{deviceUid}/plc/command");
+        when(mqttCommandPublisher.publish(any(), any()))
+                .thenReturn(new MqttCommandPublisher.Result(true, null));
+
+        PlcCommandRequest request = new PlcCommandRequest();
+        request.setPlantId(7L);
+        request.setDeviceId(11L);
+        request.setEquipment("d500_main_on");
+        request.setCommandId("set_cycle");
+        request.setStatus("APPLY");
+        request.setPayload(Map.of(
+                "parameters", Map.of(
+                        "mainOn", Map.of("value", 1800),
+                        "mainOff", 60,
+                        "blowOn", 600,
+                        "blowOff", 9000
+                )
+        ));
+
+        PlcCommandResponse response = commandService.sendCommand(request, admin);
+        assertEquals(PlcCommandState.PUBLISHED, response.getCommandState());
+        ArgumentCaptor<String> payload = ArgumentCaptor.forClass(String.class);
+        verify(mqttCommandPublisher).publish(eq("swarm/v1/devices/SWARM-HUB-ABCD/plc/command"), payload.capture());
+        JsonNode body = objectMapper.readTree(payload.getValue());
+        assertEquals("d500_main_on", body.get("equipmentId").asText());
+        assertEquals("set_cycle", body.get("operation").get("id").asText());
+        assertEquals(1800, body.get("parameters").get("mainOn").get("value").asInt());
+        assertTrue(body.get("parameters").has("blowOff"));
+    }
+
+    @Test
+    void rejectsPhysicalYCoilWrites() {
+        ObjectNode schemaJson = objectMapper.createObjectNode();
+        schemaJson.put("schemaVersion", 2);
+        schemaJson.put("protocolVersion", "2.0");
+        ArrayNode equipment = schemaJson.putArray("equipment");
+        ObjectNode y0 = equipment.addObject();
+        y0.put("id", "y0");
+        y0.put("type", "OUTPUT_MONITOR");
+        ArrayNode commands = y0.putArray("commands");
+        ObjectNode on = commands.addObject();
+        on.put("id", "on");
+        on.put("kind", "coil");
+
+        DevicePayloadConfig config = DevicePayloadConfig.builder()
+                .id(9L)
+                .deviceId(11L)
+                .version(3)
+                .active(true)
+                .schemaJson(schemaJson)
+                .build();
+        when(plantRepository.findById(7L)).thenReturn(Optional.of(plant));
+        when(deviceRepository.findById(11L)).thenReturn(Optional.of(device));
+        when(payloadConfigRepository.findFirstByDeviceIdAndActiveTrueOrderByVersionDesc(11L))
+                .thenReturn(Optional.of(config));
+
+        PlcCommandRequest request = new PlcCommandRequest();
+        request.setPlantId(7L);
+        request.setDeviceId(11L);
+        request.setEquipment("y0");
+        request.setCommandId("on");
+        assertThrows(com.biopower.exception.BadRequestException.class,
+                () -> commandService.sendCommand(request, admin));
+        verify(mqttCommandPublisher, never()).publish(any(), any());
     }
 
     @Test

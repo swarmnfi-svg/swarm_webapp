@@ -18,6 +18,7 @@ import com.biopower.model.enums.PlcCommandState;
 import com.biopower.mqtt.MqttBrokerProperties;
 import com.biopower.mqtt.MqttCommandPublisher;
 import com.biopower.plc.PlcAuthority;
+import com.biopower.plc.PlcRemoteControl;
 import com.biopower.plc.PlcSchema;
 import com.biopower.plc.PlcSchemaService;
 import com.biopower.repository.DevicePayloadConfigRepository;
@@ -175,36 +176,8 @@ public class PlcCommandService {
                 ? plc.get("connected").asBoolean(false)
                 : (plantRow != null && plantRow.getReportedAt() != null);
 
-        List<Map<String, Object>> cycleOps = new ArrayList<>();
-        if (hub != null) {
-            DevicePayloadConfig config = payloadConfigRepository
-                    .findFirstByDeviceIdAndActiveTrueOrderByVersionDesc(hub.getId())
-                    .orElse(null);
-            if (config != null) {
-                PlcSchema schema = plcSchemaService.parse(config.getSchemaJson());
-                if (schema.getEquipment() != null) {
-                    for (PlcSchema.Equipment eq : schema.getEquipment()) {
-                        if (eq.getCommands() == null) {
-                            continue;
-                        }
-                        for (PlcSchema.Command cmd : eq.getCommands()) {
-                            if (cmd.getParameters() != null && !cmd.getParameters().isEmpty()
-                                    || "timing_commit".equalsIgnoreCase(cmd.getKind())) {
-                                Map<String, Object> op = new LinkedHashMap<>();
-                                op.put("equipment", eq.getId());
-                                op.put("equipmentName", eq.getName() == null ? eq.getId() : eq.getName());
-                                op.put("deviceId", hub.getId());
-                                op.put("id", cmd.getId());
-                                op.put("label", cmd.getLabel() == null ? cmd.getId() : cmd.getLabel());
-                                op.put("kind", cmd.getKind());
-                                op.put("parameters", cmd.getParameters());
-                                cycleOps.add(op);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        List<Map<String, Object>> cycleOps = collectCycleOperations(hub, equipment);
+        reconcileStaleAuthorityCommands(hub, authority);
 
         String fault = equipment.stream()
                 .filter(row -> row.getEquipment() != null && (
@@ -328,42 +301,80 @@ public class PlcCommandService {
                 defined = PlcAuthority.syntheticCommand(commandId);
             }
             status = PlcPayloadFields.normalizeStatus(commandId);
-        } else if (schema != null && schema.getEquipment() != null && !schema.getEquipment().isEmpty()) {
+        } else {
             if (commandId == null || commandId.isBlank()) {
                 commandId = request.getStatus();
             }
             if (commandId == null || commandId.isBlank()) {
-                throw new BadRequestException("commandId is required for this PLC schema");
+                throw new BadRequestException("commandId is required for PLC commands");
             }
-            defined = plcSchemaService.requireCommand(schema, equipment, commandId);
-            if (defined.getParameters() != null && !defined.getParameters().isEmpty()) {
+            commandId = commandId.trim().toLowerCase(Locale.ROOT);
+            PlcSchema.Equipment eqDef = schema == null ? null : plcSchemaService.findEquipment(schema, equipment);
+            String type = eqDef == null ? null : eqDef.getType();
+            if (eqDef != null) {
+                try {
+                    defined = plcSchemaService.requireCommand(schema, equipment, commandId);
+                } catch (BadRequestException ex) {
+                    defined = null;
+                }
+            }
+            boolean timingRequest = (defined != null && "timing_commit".equalsIgnoreCase(defined.getKind()))
+                    || !commandParams.isEmpty()
+                    || "set_cycle".equals(commandId)
+                    || "timing_commit".equalsIgnoreCase(commandId);
+            if (defined == null && timingRequest) {
+                defined = new PlcSchema.Command();
+                defined.setId(commandId);
+                defined.setKind("timing_commit");
+                defined.setLabel("Commit cycle timings");
+                defined.setPayload(Map.of());
+                defined.setParameters(PlcRemoteControl.defaultTimingParameters());
+            }
+            if (defined != null && "timing_commit".equalsIgnoreCase(defined.getKind())
+                    && (defined.getParameters() == null || defined.getParameters().isEmpty())) {
+                defined.setParameters(PlcRemoteControl.defaultTimingParameters());
+            }
+            String kind = defined == null ? null : defined.getKind();
+            if (PlcRemoteControl.isPhysicalOutputMonitor(equipment, type)) {
+                throw new BadRequestException(
+                        "Physical Y coils / OUTPUT_MONITOR points are monitor-only. "
+                                + "Use m100–m107 (pulse/set/reset), authority grant/release, or timing commit.");
+            }
+            if (PlcRemoteControl.isRemoteCoil(equipment)
+                    && !PlcRemoteControl.isAllowlistedCommand(equipment, commandId, kind)
+                    && !timingRequest) {
+                throw new BadRequestException(
+                        "Unknown or unmapped remote operation '" + commandId + "' for " + equipment
+                                + ". Hub ops must advertise pulse/set/reset (lowercase on MQTT).");
+            }
+            if (defined != null && defined.getParameters() != null && !defined.getParameters().isEmpty()) {
+                if (commandParams.isEmpty()) {
+                    throw new BadRequestException(
+                            "Timing commit requires parameters mainOn/mainOff/blowOn/blowOff (raw PLC values).");
+                }
                 plcSchemaService.validateCommandParameters(defined, commandParams);
             }
             status = PlcPayloadFields.normalizeStatus(
                     request.getStatus() != null && !request.getStatus().isBlank()
                             ? request.getStatus()
-                            : (defined.getParameters() != null && !defined.getParameters().isEmpty()
+                            : (defined != null && defined.getParameters() != null && !defined.getParameters().isEmpty()
                             ? "APPLY"
                             : commandId));
-            if (defined.getPayload() != null && defined.getPayload().containsKey("status")
+            if (defined != null && defined.getPayload() != null && defined.getPayload().containsKey("status")
                     && defined.getPayload().get("status") != null
                     && (defined.getParameters() == null || defined.getParameters().isEmpty())) {
                 status = PlcPayloadFields.normalizeStatus(String.valueOf(defined.getPayload().get("status")));
             }
-        } else {
-            status = PlcPayloadFields.normalizeStatus(
-                    request.getStatus() != null && !request.getStatus().isBlank()
-                            ? request.getStatus()
-                            : (commandParams.isEmpty() ? "ON" : "APPLY"));
         }
 
+        boolean timingOp = defined != null && "timing_commit".equalsIgnoreCase(defined.getKind());
         PlcEquipment row = plcEquipmentRepository.findByDeviceIdAndEquipment(device.getId(), equipment)
                 .orElseGet(() -> {
-                    boolean known = authorityOp
+                    boolean known = authorityOp || timingOp || PlcRemoteControl.isRemoteCoil(equipment)
                             || (schema != null && plcSchemaService.findEquipment(schema, equipment) != null);
                     if (!known) {
                         throw new BadRequestException(
-                                "Unknown equipment '" + equipment + "'. Configure it in the PLC schema or wait for a report.");
+                                "Unknown equipment '" + equipment + "'. Configure it in the PLC schema or wait for DISCOVERY.");
                     }
                     return PlcEquipment.builder()
                             .tenantId(device.getTenantId())
@@ -511,7 +522,7 @@ public class PlcCommandService {
         if (commandId != null && !commandId.isBlank()) {
             String operationId = PlcAuthority.isAuthorityEquipment(equipment)
                     ? PlcAuthority.canonicalizeOperation(commandId)
-                    : commandId;
+                    : commandId.trim().toLowerCase(Locale.ROOT);
             root.put("commandId", operationId);
             ObjectNode operation = root.putObject("operation");
             operation.put("id", operationId);
@@ -527,9 +538,15 @@ public class PlcCommandService {
             }
         }
         ObjectNode parametersNode = root.putObject("parameters");
-        Map<String, PlcSchema.Parameter> defs = defined == null || defined.getParameters() == null
-                ? Map.of()
-                : defined.getParameters();
+        boolean timingCommit = defined != null && "timing_commit".equalsIgnoreCase(defined.getKind());
+        Map<String, PlcSchema.Parameter> defs;
+        if (defined != null && defined.getParameters() != null && !defined.getParameters().isEmpty()) {
+            defs = defined.getParameters();
+        } else if (timingCommit) {
+            defs = PlcRemoteControl.defaultTimingParameters();
+        } else {
+            defs = Map.of();
+        }
         if (!defs.isEmpty()) {
             for (Map.Entry<String, PlcSchema.Parameter> entry : defs.entrySet()) {
                 Object raw = commandParams.get(entry.getKey());
@@ -688,6 +705,30 @@ public class PlcCommandService {
                 type = PlcAuthority.TYPE;
             }
         }
+        String finalType = type;
+        commands = commands.stream()
+                .filter(cmd -> PlcRemoteControl.isAllowlistedCommand(
+                        row.getEquipment(),
+                        String.valueOf(cmd.get("id")),
+                        cmd.get("kind") == null ? null : String.valueOf(cmd.get("kind"))))
+                .map(cmd -> {
+                    if ("timing_commit".equalsIgnoreCase(String.valueOf(cmd.get("kind")))
+                            && (!(cmd.get("parameters") instanceof Map<?, ?> params) || params.isEmpty())) {
+                        Map<String, Object> copy = new LinkedHashMap<>(cmd);
+                        copy.put("parameters", PlcRemoteControl.defaultTimingParametersAsMaps());
+                        return copy;
+                    }
+                    if (cmd.get("id") != null) {
+                        Map<String, Object> copy = new LinkedHashMap<>(cmd);
+                        copy.put("id", String.valueOf(cmd.get("id")).toLowerCase(Locale.ROOT));
+                        return copy;
+                    }
+                    return cmd;
+                })
+                .toList();
+        if (PlcRemoteControl.isPhysicalOutputMonitor(row.getEquipment(), finalType)) {
+            commands = List.of();
+        }
         return PlcEquipmentResponse.builder()
                 .id(row.getId())
                 .tenantId(row.getTenantId())
@@ -811,5 +852,135 @@ public class PlcCommandService {
             }
         }
         return grant && release;
+    }
+
+    private List<Map<String, Object>> collectCycleOperations(Device hub, List<PlcEquipmentResponse> equipment) {
+        List<Map<String, Object>> cycleOps = new ArrayList<>();
+        if (hub == null) {
+            return cycleOps;
+        }
+        DevicePayloadConfig config = payloadConfigRepository
+                .findFirstByDeviceIdAndActiveTrueOrderByVersionDesc(hub.getId())
+                .orElse(null);
+        if (config != null) {
+            PlcSchema schema = plcSchemaService.parse(config.getSchemaJson());
+            if (schema.getEquipment() != null) {
+                for (PlcSchema.Equipment eq : schema.getEquipment()) {
+                    if (eq.getCommands() == null) {
+                        continue;
+                    }
+                    for (PlcSchema.Command cmd : eq.getCommands()) {
+                        if ((cmd.getParameters() != null && !cmd.getParameters().isEmpty())
+                                || "timing_commit".equalsIgnoreCase(cmd.getKind())) {
+                            cycleOps.add(cycleOp(hub.getId(), eq.getId(),
+                                    eq.getName() == null ? eq.getId() : eq.getName(),
+                                    cmd.getId(),
+                                    cmd.getLabel() == null ? cmd.getId() : cmd.getLabel(),
+                                    cmd.getKind(),
+                                    cmd.getParameters() == null || cmd.getParameters().isEmpty()
+                                            ? PlcRemoteControl.defaultTimingParametersAsMaps()
+                                            : objectMapper.convertValue(cmd.getParameters(), Map.class)));
+                        }
+                    }
+                }
+            }
+        }
+        for (PlcEquipmentResponse row : equipment) {
+            if (row.getCommands() == null) {
+                continue;
+            }
+            for (Map<String, Object> cmd : row.getCommands()) {
+                if (!"timing_commit".equalsIgnoreCase(String.valueOf(cmd.get("kind")))
+                        && !(cmd.get("parameters") instanceof Map<?, ?> params && !params.isEmpty()
+                        && (params.containsKey("mainOn") || params.containsKey("main_on")))) {
+                    continue;
+                }
+                String id = String.valueOf(cmd.get("id")).toLowerCase(Locale.ROOT);
+                boolean exists = cycleOps.stream().anyMatch(op ->
+                        String.valueOf(op.get("equipment")).equalsIgnoreCase(row.getEquipment())
+                                && String.valueOf(op.get("id")).equalsIgnoreCase(id));
+                if (exists) {
+                    continue;
+                }
+                Object parameters = cmd.get("parameters");
+                if (!(parameters instanceof Map<?, ?> map) || map.isEmpty()) {
+                    parameters = PlcRemoteControl.defaultTimingParametersAsMaps();
+                }
+                cycleOps.add(cycleOp(hub.getId(), row.getEquipment(),
+                        row.getName() == null ? row.getEquipment() : row.getName(),
+                        id,
+                        cmd.get("label") == null ? id : String.valueOf(cmd.get("label")),
+                        "timing_commit",
+                        parameters));
+            }
+        }
+        if (cycleOps.isEmpty()) {
+            // Hub RC3.4 bench timing profile defaults to d500_main_on / set_cycle.
+            cycleOps.add(cycleOp(hub.getId(), "d500_main_on", "Cycle timings",
+                    "set_cycle", "Commit cycle timings", "timing_commit",
+                    PlcRemoteControl.defaultTimingParametersAsMaps()));
+        }
+        return cycleOps;
+    }
+
+    private static Map<String, Object> cycleOp(Long deviceId, String equipment, String equipmentName,
+                                               String id, String label, String kind, Object parameters) {
+        Map<String, Object> op = new LinkedHashMap<>();
+        op.put("equipment", equipment);
+        op.put("equipmentName", equipmentName);
+        op.put("deviceId", deviceId);
+        op.put("id", id == null ? null : id.toLowerCase(Locale.ROOT));
+        op.put("label", label);
+        op.put("kind", kind == null ? "timing_commit" : kind);
+        op.put("parameters", parameters);
+        return op;
+    }
+
+    private void reconcileStaleAuthorityCommands(Device hub, String authority) {
+        if (hub == null || authority == null || "UNKNOWN".equalsIgnoreCase(authority)) {
+            return;
+        }
+        LocalDateTime now = LocalDateTime.now();
+        List<PlcCommand> recent = plcCommandRepository
+                .findTop20ByDeviceIdAndEquipmentOrderByCreatedAtDesc(hub.getId(), PlcAuthority.EQUIPMENT_ID);
+        for (PlcCommand cmd : recent) {
+            if (cmd.getCommandState() != PlcCommandState.SUBMITTED
+                    && cmd.getCommandState() != PlcCommandState.PUBLISHED) {
+                continue;
+            }
+            if (PlcRemoteControl.authorityMatchesPending(cmd.getRequestedStatus(), authority)) {
+                cmd.setCommandState(PlcCommandState.ACKNOWLEDGED);
+                cmd.setAcknowledgedAt(now);
+                cmd.setPublishError(null);
+                plcCommandRepository.save(cmd);
+                continue;
+            }
+            if (cmd.getCreatedAt() != null && cmd.getCreatedAt().isBefore(now.minusSeconds(20))) {
+                cmd.setCommandState(PlcCommandState.TIMED_OUT);
+                cmd.setPublishError(trimError(
+                        "No COMMAND_RESULT within 20s and TELEMETRY authority did not match requested "
+                                + cmd.getRequestedStatus() + " (live=" + authority + ")."));
+                plcCommandRepository.save(cmd);
+            }
+        }
+        plcEquipmentRepository.findByDeviceIdAndEquipment(hub.getId(), PlcAuthority.EQUIPMENT_ID)
+                .ifPresent(row -> {
+                    if (PlcRemoteControl.authorityMatchesPending(row.getPendingStatus(), authority)) {
+                        row.setPendingStatus(null);
+                        row.setPendingCommandId(null);
+                        row.setPendingSince(null);
+                        row.setLastCommandError(null);
+                        plcEquipmentRepository.save(row);
+                    } else if (row.getPendingSince() != null
+                            && row.getPendingSince().isBefore(now.minusSeconds(20))) {
+                        row.setLastCommandError(trimError(
+                                "Arm command pending cleared after timeout; live authority is " + authority
+                                        + ". Retry grant/release if needed."));
+                        row.setPendingStatus(null);
+                        row.setPendingCommandId(null);
+                        row.setPendingSince(null);
+                        plcEquipmentRepository.save(row);
+                    }
+                });
     }
 }

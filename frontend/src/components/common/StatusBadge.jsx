@@ -35,6 +35,8 @@ const STATUS_MAP = {
   RELEASE: { label: 'RELEASE', color: 'default' },
   REJECTED: { label: 'Rejected', color: 'error' },
   FAILED: { label: 'Failed', color: 'error' },
+  TIMED_OUT: { label: 'Timed out', color: 'warning' },
+  EXECUTED: { label: 'Executed', color: 'success' },
   SUBMITTED: { label: 'Submitted', color: 'info' },
   PUBLISHED: { label: 'Published', color: 'info' },
   PUBLISH_FAILED: { label: 'Publish failed', color: 'error' },

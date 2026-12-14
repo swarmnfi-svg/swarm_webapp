@@ -13,11 +13,14 @@ import StatusBadge from '../components/common/StatusBadge';
 import PlcPlantSummaryPanel from '../components/plc/PlcPlantSummaryPanel';
 import PlcCycleConfigPanel from '../components/plc/PlcCycleConfigPanel';
 import PlcArmAuthorityPanel from '../components/plc/PlcArmAuthorityPanel';
+import { displayCommandState } from '../utils/plcAuthority';
+import { monitorOnlyReason, writableCommands } from '../utils/plcRemoteControl';
 
 const SEMANTIC_ORDER = [
   'plant', 'authority', 'y0', 'y4', 'y1', 'y2', 'y3', 'x21', 'x22', 'x24', 'x25', 'x26', 'x27',
   'x0', 'x1', 'x2', 'x3', 'x4', 'x5', 'x6', 'x7', 'x20', 'x23',
   'm100', 'm101', 'm102', 'm103', 'm104', 'm105', 'm106', 'm107', 'm1', 'm0', 'm30',
+  'd500_main_on', 'd501_main_off', 'd502_blow_on', 'd503_blow_off',
 ];
 
 function equipmentLabel(row) {
@@ -96,12 +99,13 @@ export default function PlcManagement() {
     setError('');
     setInfo('');
     try {
+      const commandId = String(command.id || '').toLowerCase();
       const { data } = await plcAPI.sendCommand({
         plantId: row.plantId,
         deviceId: row.deviceId,
         equipment: row.equipment,
-        commandId: command.id,
-        status: command.payload?.status || command.id,
+        commandId,
+        status: command.payload?.status || commandId,
         payload: { ...(command.payload || {}), ...extraPayload },
       });
       const result = data.data;
@@ -221,11 +225,9 @@ export default function PlcManagement() {
               </TableHead>
               <TableBody>
                 {displayRows.map((row) => {
-                  const commands = (row.commands || []).filter((c) => !(c.parameters && Object.keys(c.parameters).length)
-                    && c.kind !== 'timing_commit');
-                  const mapped = commands.length
-                    ? commands
-                    : [{ id: row.reportedStatus === 'ON' ? 'OFF' : 'ON', label: row.reportedStatus === 'ON' ? 'Turn OFF' : 'Turn ON', payload: { status: row.reportedStatus === 'ON' ? 'OFF' : 'ON' } }];
+                  const mapped = writableCommands(row).filter((c) => c.kind !== 'timing_commit'
+                    && !(c.parameters && Object.keys(c.parameters).length));
+                  const reason = monitorOnlyReason(row);
                   const busy = pendingKey.startsWith(`${row.deviceId}:${row.equipment}`) || Boolean(row.pendingStatus);
                   return (
                     <TableRow key={row.id || `${row.deviceId}-${row.equipment}`} hover>
@@ -266,7 +268,7 @@ export default function PlcManagement() {
                       <TableCell>
                         {row.capability === 'IOT' ? (
                           <Typography variant="caption" color="text.secondary">Monitoring only</Typography>
-                        ) : (
+                        ) : mapped.length ? (
                           <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap>
                             {mapped.map((command) => (
                               <Button
@@ -280,6 +282,8 @@ export default function PlcManagement() {
                               </Button>
                             ))}
                           </Stack>
+                        ) : (
+                          <Typography variant="caption" color="text.secondary">{reason || 'Monitor only'}</Typography>
                         )}
                       </TableCell>
                     </TableRow>
@@ -318,7 +322,12 @@ export default function PlcManagement() {
                       <TableCell>{cmd.createdAt || '—'}</TableCell>
                       <TableCell>{cmd.equipment}</TableCell>
                       <TableCell>{cmd.requestedStatus}</TableCell>
-                      <TableCell><StatusBadge status={cmd.commandState} /></TableCell>
+                      <TableCell>
+                        {(() => {
+                          const shown = displayCommandState(cmd);
+                          return <StatusBadge status={shown.status} label={shown.label} />;
+                        })()}
+                      </TableCell>
                       <TableCell>
                         <Typography variant="caption">{cmd.messageId}</Typography>
                       </TableCell>

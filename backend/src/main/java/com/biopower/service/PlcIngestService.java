@@ -13,6 +13,7 @@ import com.biopower.model.enums.DeviceLifecycle;
 import com.biopower.model.enums.IngestTransport;
 import com.biopower.model.enums.PlcCommandState;
 import com.biopower.plc.PlcAuthority;
+import com.biopower.plc.PlcRemoteControl;
 import com.biopower.plc.PlcSchema;
 import com.biopower.plc.PlcSchemaService;
 import com.biopower.repository.DevicePayloadConfigRepository;
@@ -382,29 +383,38 @@ public class PlcIngestService {
             row.setConfigVersion(report.getConfigVersion());
         }
         if (row.getPendingStatus() != null && row.getPendingStatus().equals(status)) {
-            row.setPendingStatus(null);
-            row.setPendingSince(null);
-            Long pendingId = row.getPendingCommandId();
-            row.setPendingCommandId(null);
-            row.setLastCommandError(null);
-            if (pendingId != null) {
-                plcCommandRepository.findById(pendingId).ifPresent(cmd -> {
-                    cmd.setCommandState(PlcCommandState.ACKNOWLEDGED);
-                    cmd.setAcknowledgedAt(now);
-                    plcCommandRepository.save(cmd);
-                });
-            }
+            acknowledgePending(row, now, null);
+        } else if (PlcAuthority.isAuthorityEquipment(equipment)
+                && PlcRemoteControl.authorityMatchesPending(row.getPendingStatus(), status)) {
+            // Grant/release pendingStatus is GRANT/RELEASE; telemetry reports LOCAL/REMOTE/TECH_HOLD.
+            acknowledgePending(row, now, "Confirmed by TELEMETRY authority=" + status);
         }
         if (report.getMessageId() != null && !report.getMessageId().isBlank()) {
             plcCommandRepository.findByMessageId(report.getMessageId().trim()).ifPresent(cmd -> {
                 if (cmd.getDeviceId().equals(device.getId())
                         && cmd.getEquipment().equals(equipment)
-                        && cmd.getRequestedStatus().equals(status)) {
+                        && (cmd.getRequestedStatus().equals(status)
+                        || (PlcAuthority.isAuthorityEquipment(equipment)
+                        && PlcRemoteControl.authorityMatchesPending(cmd.getRequestedStatus(), status)))) {
                     cmd.setCommandState(PlcCommandState.ACKNOWLEDGED);
                     cmd.setAcknowledgedAt(now);
+                    cmd.setPublishError(null);
                     plcCommandRepository.save(cmd);
                 }
             });
+        }
+        if (PlcAuthority.isAuthorityEquipment(equipment)) {
+            reconcileOpenAuthorityCommands(device, status, now);
+        } else if (PLANT_EQUIPMENT_ID.equalsIgnoreCase(equipment) && rootHasAuthority(parameters)) {
+            String fromPlc = null;
+            if (parameters.has("plc") && parameters.get("plc").hasNonNull("authority")) {
+                fromPlc = parameters.get("plc").get("authority").asText();
+            } else if (parameters.hasNonNull("authority")) {
+                fromPlc = parameters.get("authority").asText();
+            }
+            if (fromPlc != null) {
+                reconcileOpenAuthorityCommands(device, fromPlc, now);
+            }
         }
         PlcEquipment saved = plcEquipmentRepository.save(row);
 
@@ -480,7 +490,74 @@ public class PlcIngestService {
                 return code;
             }
         }
+        String reject = text(root, "rejectCode");
+        if (reject != null) {
+            String message = text(root, "message");
+            return message == null ? reject : reject + ": " + message;
+        }
         return text(root, "result");
+    }
+
+    private void acknowledgePending(PlcEquipment row, LocalDateTime now, String note) {
+        Long pendingId = row.getPendingCommandId();
+        row.setPendingStatus(null);
+        row.setPendingSince(null);
+        row.setPendingCommandId(null);
+        row.setLastCommandError(null);
+        if (pendingId != null) {
+            plcCommandRepository.findById(pendingId).ifPresent(cmd -> {
+                if (cmd.getCommandState() == PlcCommandState.SUBMITTED
+                        || cmd.getCommandState() == PlcCommandState.PUBLISHED
+                        || cmd.getCommandState() == PlcCommandState.TIMED_OUT) {
+                    cmd.setCommandState(PlcCommandState.ACKNOWLEDGED);
+                    cmd.setAcknowledgedAt(now);
+                    if (note != null) {
+                        cmd.setPublishError(null);
+                    }
+                    plcCommandRepository.save(cmd);
+                }
+            });
+        }
+    }
+
+    private boolean rootHasAuthority(JsonNode parameters) {
+        if (parameters == null || parameters.isNull()) {
+            return false;
+        }
+        if (parameters.hasNonNull("authority")) {
+            return true;
+        }
+        JsonNode plc = parameters.get("plc");
+        return plc != null && plc.hasNonNull("authority");
+    }
+
+    private void reconcileOpenAuthorityCommands(Device device, String reportedAuthority, LocalDateTime now) {
+        String authority = PlcAuthority.displayState(reportedAuthority);
+        if (authority == null) {
+            return;
+        }
+        List<PlcCommand> recent = plcCommandRepository
+                .findTop20ByDeviceIdAndEquipmentOrderByCreatedAtDesc(device.getId(), PlcAuthority.EQUIPMENT_ID);
+        for (PlcCommand cmd : recent) {
+            if (cmd.getCommandState() != PlcCommandState.SUBMITTED
+                    && cmd.getCommandState() != PlcCommandState.PUBLISHED
+                    && cmd.getCommandState() != PlcCommandState.TIMED_OUT) {
+                continue;
+            }
+            if (PlcRemoteControl.authorityMatchesPending(cmd.getRequestedStatus(), authority)) {
+                cmd.setCommandState(PlcCommandState.ACKNOWLEDGED);
+                cmd.setAcknowledgedAt(now);
+                cmd.setPublishError(null);
+                plcCommandRepository.save(cmd);
+            }
+        }
+        plcEquipmentRepository.findByDeviceIdAndEquipment(device.getId(), PlcAuthority.EQUIPMENT_ID)
+                .ifPresent(row -> {
+                    if (PlcRemoteControl.authorityMatchesPending(row.getPendingStatus(), authority)) {
+                        acknowledgePending(row, now, "Confirmed by TELEMETRY authority=" + authority);
+                        plcEquipmentRepository.save(row);
+                    }
+                });
     }
 
     private static String trimError(String error) {

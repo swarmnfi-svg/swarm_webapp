@@ -151,6 +151,9 @@ GitHub SWARM now understands hub **schemaVersion 2.0** messages (`DISCOVERY` / `
 
 - Plant summary: `GET /api/plc/plants/{plantId}/summary` (PLC UP/DOWN, CPU, AUTO/MANUAL, faults, MPCB, E-stop, quality, **Arm authority LOCAL / REMOTE / TECH HOLD**, remote availability, timing.live).
 - Arm toggle (Monitor → PLC): `POST /api/plc/commands` with `equipment=authority` and `commandId=grant|release` (aliases `arm` / `disarm`). Publishes hub RC3.4 V2 COMMAND — **not** an m100 pulse and **not** a 120 s lease. Virtual `authority` equipment is listed even before DISCOVERY. MQTT release during TECH HOLD is rejected `ARM_TECH_HOLD`; coil writes while LOCAL are rejected `ARM_NOT_GRANTED` by the hub.
+- **Reliability:** pending grant/release is ACK’d when TELEMETRY authority already matches (LOCAL after release, REMOTE/TECH HOLD after grant), even if COMMAND_RESULT is late/missing. UI waits for COMMAND_RESULT or matching telemetry and does **not** show Timed out when `actualState` already matches. Hub `BUSY` is surfaced with retry. Stale pending without match can become `TIMED_OUT` after ~20 s.
+- **Allowlist:** equipment table never invents On/Off for physical Y / OUTPUT_MONITOR points. Writable ops are m100–m107 (`pulse`/`set`/`reset`, lowercase on the wire), authority grant/release, and timing_commit.
+- **Cycle timing:** plant summary always exposes a timing_commit op with mainOn/mainOff/blowOn/blowOff parameters (schema, DISCOVERY, or OWC500 defaults for hub `d500_main_on`/`set_cycle`). Commit rejects empty parameters.
 
 Expected MQTT payload (topic `swarm/v1/devices/{deviceUid}/plc/command` on RC3 hubs — set `MQTT_PLC_WRITE_TOPIC_TEMPLATE` accordingly):
 
